@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal EnableDelayedExpansion
 chcp 65001 >nul
 cd /d "%~dp0"
 
@@ -41,7 +41,7 @@ if defined PORT_PID (
   echo Port %APP_PORT% is already occupied by process %PORT_PID%.
   echo If the browser still shows the old page, this is probably the old service.
   set /p "KILL_OLD=Stop this old service and start the new one? [Y/N] "
-  if /i "%KILL_OLD%"=="Y" (
+  if /i "!KILL_OLD!"=="Y" (
     taskkill /PID %PORT_PID% /F
     if errorlevel 1 (
       echo.
