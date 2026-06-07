@@ -65,10 +65,15 @@ Optional settings:
 VOLCENGINE_TTS_SPEED=1.0
 VOLCENGINE_TTS_VOLUME=1.0
 VOLCENGINE_TTS_PITCH=1.0
+
+WHISPER_MODEL_SIZE=medium
+WHISPER_DEVICE=cuda
+WHISPER_COMPUTE_TYPE=float16
 ```
 
 Behavior:
 
+- Whisper uses `medium + cuda + float16` by default when these settings are present, which is recommended for an NVIDIA GPU.
 - Qwen translates the English transcript into a natural Chinese podcast-style script.
 - Doubao/Volcengine TTS generates the Chinese MP3.
 - New Volcengine TTS API access uses `VOLCENGINE_TTS_API_KEY`; old AppID access uses `VOLCENGINE_TTS_APPID` and `VOLCENGINE_TTS_TOKEN`.

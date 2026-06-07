@@ -14,13 +14,15 @@ from flask import Flask, Response, jsonify, redirect, render_template_string, re
 from bilibili_audio_translate import ProcessResult, load_env_file, process_input
 
 
+load_env_file()
+
 OUTPUT_DIR = Path("outputs")
-MODEL_SIZE = "small"
+MODEL_SIZE = os.getenv("WHISPER_MODEL_SIZE", "medium")
+WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cuda")
+WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "float16")
 HOST = "0.0.0.0"
 PORT = int(os.getenv("PORT", "7860"))
 APP_VERSION = "Qwen + Doubao 新版"
-
-load_env_file()
 
 app = Flask(__name__)
 executor = ThreadPoolExecutor(max_workers=1)
@@ -40,6 +42,8 @@ class Job:
     updated_at: float = field(default_factory=time.time)
     result: ProcessResult | None = None
     error: str | None = None
+    title: str | None = None
+    restored: bool = False
 
 
 PAGE = """
@@ -48,70 +52,239 @@ PAGE = """
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Bilibili 中文音频生成器 - {{ app_version }}</title>
+  <title>listen-later-ai - {{ app_version }}</title>
   <style>
     :root {
       color-scheme: light;
-      --ink: #202124;
-      --muted: #5f6368;
-      --line: #d7dce2;
-      --accent: #1677ff;
-      --ok: #16833a;
-      --warn: #a05a00;
-      --bad: #b3261e;
-      --bg: #f6f8fb;
-      --panel: #ffffff;
+      --ink: #101828;
+      --muted: #667085;
+      --subtle: #98a2b3;
+      --line: #d7dde8;
+      --paper: #ffffff;
+      --soft: #f7f9fc;
+      --canvas: #eef3f7;
+      --night: #101820;
+      --night-2: #172331;
+      --accent: #0e7c86;
+      --accent-2: #0f6fdb;
+      --gold: #c4892c;
+      --ok: #147a3f;
+      --warn: #a35d00;
+      --bad: #b42318;
+      --shadow: 0 18px 50px rgba(16, 24, 40, 0.12);
+      --shadow-soft: 0 8px 24px rgba(16, 24, 40, 0.08);
     }
     * { box-sizing: border-box; }
+    html { min-width: 320px; }
     body {
       margin: 0;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
       color: var(--ink);
-      background: var(--bg);
+      background: var(--canvas);
     }
-    main {
-      width: min(920px, calc(100vw - 32px));
+    button, input { font: inherit; }
+    .top-band {
+      background:
+        linear-gradient(135deg, rgba(16, 24, 32, 0.98), rgba(18, 43, 50, 0.98) 54%, rgba(44, 39, 30, 0.98));
+      color: #fff;
+      border-bottom: 1px solid rgba(255,255,255,0.14);
+    }
+    .shell {
+      width: min(1180px, calc(100vw - 32px));
       margin: 0 auto;
-      padding: 32px 0 56px;
     }
-    h1 {
-      margin: 0 0 8px;
-      font-size: 28px;
-      line-height: 1.2;
+    .nav {
+      min-height: 68px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+    .brand-mark {
+      width: 40px;
+      height: 40px;
+      display: grid;
+      place-items: center;
+      border-radius: 8px;
+      background: #f2f7f7;
+      color: var(--accent);
+      font-weight: 900;
       letter-spacing: 0;
+      box-shadow: inset 0 0 0 1px rgba(16,24,40,0.08);
     }
-    .sub {
-      margin: 0 0 24px;
-      color: var(--muted);
-      font-size: 15px;
-      line-height: 1.6;
+    .brand-name {
+      font-size: 16px;
+      font-weight: 800;
+      letter-spacing: 0;
+      white-space: nowrap;
     }
-    .badges {
+    .nav-status {
       display: flex;
       gap: 8px;
       flex-wrap: wrap;
-      margin: 0 0 18px;
+      justify-content: flex-end;
     }
-    .badge {
+    .pill {
+      min-height: 30px;
       display: inline-flex;
-      min-height: 28px;
       align-items: center;
-      border: 1px solid var(--line);
+      border: 1px solid rgba(255,255,255,0.18);
       border-radius: 999px;
-      padding: 0 10px;
-      background: #fff;
-      color: var(--muted);
-      font-size: 13px;
-      font-weight: 600;
+      padding: 0 11px;
+      color: rgba(255,255,255,0.84);
+      background: rgba(255,255,255,0.08);
+      font-size: 12px;
+      font-weight: 700;
+      white-space: nowrap;
     }
-    .panel {
-      background: var(--panel);
+    .hero {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 370px;
+      gap: 28px;
+      align-items: end;
+      padding: 30px 0 44px;
+    }
+    .eyebrow {
+      margin: 0 0 12px;
+      color: #c7e7e5;
+      font-size: 13px;
+      font-weight: 800;
+      letter-spacing: 0;
+    }
+    h1 {
+      max-width: 760px;
+      margin: 0;
+      font-size: 42px;
+      line-height: 1.12;
+      letter-spacing: 0;
+    }
+    .lead {
+      max-width: 690px;
+      margin: 16px 0 0;
+      color: rgba(255,255,255,0.76);
+      font-size: 16px;
+      line-height: 1.72;
+    }
+    .signal-row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 22px;
+    }
+    .signal {
+      min-height: 34px;
+      display: inline-flex;
+      align-items: center;
+      border: 1px solid rgba(255,255,255,0.16);
+      border-radius: 8px;
+      padding: 0 12px;
+      background: rgba(255,255,255,0.08);
+      color: rgba(255,255,255,0.9);
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .visual {
+      border: 1px solid rgba(255,255,255,0.14);
+      border-radius: 8px;
+      background: rgba(255,255,255,0.07);
+      padding: 18px;
+      box-shadow: var(--shadow);
+    }
+    .wave-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      color: rgba(255,255,255,0.9);
+      font-size: 13px;
+      font-weight: 800;
+      margin-bottom: 16px;
+    }
+    .wave-badge {
+      color: #0b2d31;
+      background: #bdf2e8;
+      border-radius: 999px;
+      padding: 4px 9px;
+      font-size: 12px;
+      font-weight: 900;
+    }
+    .wave {
+      height: 116px;
+      display: grid;
+      grid-template-columns: repeat(34, 1fr);
+      gap: 4px;
+      align-items: end;
+      padding: 10px 0;
+    }
+    .bar {
+      min-width: 0;
+      border-radius: 4px 4px 0 0;
+      background: #7fe1d4;
+      opacity: 0.95;
+      height: var(--h);
+    }
+    .pipeline {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      margin-top: 14px;
+    }
+    .step {
+      border-radius: 8px;
+      background: rgba(255,255,255,0.1);
+      padding: 10px;
+      color: rgba(255,255,255,0.84);
+      font-size: 12px;
+      line-height: 1.35;
+    }
+    .step strong {
+      display: block;
+      color: #fff;
+      font-size: 13px;
+      margin-bottom: 2px;
+    }
+    main.shell {
+      padding: 22px 0 56px;
+    }
+    .workbench {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 330px;
+      gap: 18px;
+      align-items: start;
+    }
+    .creator {
       border: 1px solid var(--line);
       border-radius: 8px;
-      padding: 18px;
-      box-shadow: 0 1px 2px rgba(20, 28, 38, 0.04);
+      background: var(--paper);
+      padding: 20px;
+      box-shadow: var(--shadow-soft);
     }
-    form {
+    .section-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+      align-items: start;
+      margin-bottom: 16px;
+    }
+    .section-title {
+      margin: 0;
+      font-size: 19px;
+      line-height: 1.3;
+      letter-spacing: 0;
+    }
+    .section-note {
+      margin: 5px 0 0;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    .form-grid {
       display: grid;
       grid-template-columns: 1fr auto;
       gap: 10px;
@@ -119,62 +292,158 @@ PAGE = """
     }
     input[type="url"] {
       width: 100%;
-      min-height: 46px;
-      border: 1px solid var(--line);
-      border-radius: 6px;
-      padding: 0 12px;
+      min-height: 52px;
+      border: 1px solid #cfd7e4;
+      border-radius: 8px;
+      padding: 0 15px;
       font-size: 15px;
+      color: var(--ink);
       background: #fff;
+      outline: none;
+      box-shadow: inset 0 1px 0 rgba(16,24,40,0.03);
+    }
+    input[type="url"]:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 4px rgba(14,124,134,0.14);
     }
     button, .button {
-      min-height: 46px;
+      min-height: 44px;
       border: 0;
-      border-radius: 6px;
+      border-radius: 8px;
       padding: 0 16px;
       background: var(--accent);
       color: #fff;
-      font-size: 15px;
-      font-weight: 600;
+      font-size: 14px;
+      font-weight: 800;
       text-decoration: none;
       display: inline-flex;
       align-items: center;
       justify-content: center;
       cursor: pointer;
       white-space: nowrap;
+      transition: transform 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
+    }
+    button:hover, .button:hover {
+      transform: translateY(-1px);
+      box-shadow: 0 8px 18px rgba(14,124,134,0.18);
+    }
+    button:disabled {
+      cursor: wait;
+      opacity: 0.65;
+      transform: none;
+      box-shadow: none;
+    }
+    .primary-action {
+      min-height: 52px;
+      padding: 0 22px;
+      background: #0e7c86;
     }
     .ghost {
-      background: #eef3f8;
+      background: #edf3f7;
       color: var(--ink);
+      box-shadow: none;
     }
-    .jobs {
-      margin-top: 20px;
-      display: grid;
-      gap: 10px;
+    .danger {
+      background: #fff0ed;
+      color: var(--bad);
+      box-shadow: none;
     }
-    .job {
-      display: grid;
-      gap: 9px;
-      border-top: 1px solid var(--line);
-      padding-top: 14px;
-    }
-    .meta {
-      display: flex;
-      gap: 10px;
-      flex-wrap: wrap;
-      align-items: center;
+    .status-line {
+      min-height: 22px;
+      margin-top: 11px;
       color: var(--muted);
       font-size: 13px;
     }
-    .status {
+    .status-line.bad { color: var(--bad); }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin: 18px 0 0;
+    }
+    .metric {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--soft);
+      padding: 13px;
+    }
+    .metric-label {
+      color: var(--muted);
+      font-size: 12px;
       font-weight: 700;
+      margin-bottom: 6px;
+    }
+    .metric-value {
+      color: var(--ink);
+      font-size: 24px;
+      font-weight: 900;
+      line-height: 1;
+    }
+    .jobs {
+      margin-top: 18px;
+      display: grid;
+      gap: 12px;
+    }
+    .job {
+      display: grid;
+      gap: 12px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 15px;
+      background: var(--paper);
+      box-shadow: 0 6px 20px rgba(16,24,40,0.06);
+    }
+    .job-top {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 12px;
+      align-items: start;
+    }
+    .job-title {
+      margin: 0 0 8px;
+      font-size: 15px;
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+    }
+    .meta {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    .meta span {
+      min-height: 24px;
+      display: inline-flex;
+      align-items: center;
+      border-radius: 999px;
+      background: var(--soft);
+      padding: 0 9px;
+    }
+    .status {
+      font-weight: 900;
       color: var(--warn);
     }
     .done { color: var(--ok); }
     .failed { color: var(--bad); }
-    .url {
-      overflow-wrap: anywhere;
+    .running { color: var(--accent-2); }
+    .queued { color: var(--warn); }
+    .job-tools {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+    .tool-button {
+      min-height: 34px;
+      border-radius: 8px;
+      padding: 0 10px;
+      background: #edf3f7;
       color: var(--ink);
-      font-size: 14px;
+      font-size: 12px;
+      font-weight: 800;
     }
     .progress-row {
       display: grid;
@@ -186,83 +455,373 @@ PAGE = """
       height: 10px;
       overflow: hidden;
       border-radius: 999px;
-      background: #e9edf3;
+      background: #e8edf3;
     }
     .progress-fill {
       height: 100%;
       width: var(--progress);
-      background: var(--accent);
+      background: linear-gradient(90deg, #0e7c86, #0f6fdb 72%, #c4892c);
       transition: width 0.25s ease;
     }
     .progress-number {
-      width: 44px;
+      width: 46px;
       text-align: right;
       font-variant-numeric: tabular-nums;
       color: var(--muted);
       font-size: 13px;
+      font-weight: 800;
     }
     audio {
       width: 100%;
-      margin-top: 6px;
+      margin-top: 2px;
     }
     .actions {
       display: flex;
       gap: 8px;
       flex-wrap: wrap;
     }
+    details.error-box {
+      border: 1px solid #ffd2cc;
+      border-radius: 8px;
+      background: #fff7f5;
+      color: var(--bad);
+      padding: 10px 12px;
+      font-size: 13px;
+    }
+    details.error-box pre {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      margin: 8px 0 0;
+      color: var(--bad);
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+    .empty {
+      border: 1px dashed #cbd5e1;
+      border-radius: 8px;
+      padding: 34px 18px;
+      text-align: center;
+      color: var(--muted);
+      background: #f8fafc;
+    }
+    .side {
+      position: sticky;
+      top: 16px;
+      display: grid;
+      gap: 12px;
+    }
+    .side-panel {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--paper);
+      padding: 16px;
+      box-shadow: var(--shadow-soft);
+    }
+    .quick-list {
+      display: grid;
+      gap: 9px;
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .quick-list strong {
+      color: var(--ink);
+      font-weight: 800;
+    }
+    .divider {
+      height: 1px;
+      background: var(--line);
+      margin: 14px 0;
+    }
+    @media (max-width: 900px) {
+      .hero, .workbench { grid-template-columns: 1fr; }
+      .visual, .side { position: static; }
+      .nav { align-items: flex-start; flex-direction: column; }
+      .nav-status { justify-content: flex-start; }
+    }
     @media (max-width: 640px) {
-      main { width: min(100vw - 24px, 920px); padding-top: 20px; }
-      h1 { font-size: 23px; }
-      form { grid-template-columns: 1fr; }
+      .shell { width: min(100vw - 24px, 1180px); }
+      .hero { padding-top: 20px; }
+      h1 { font-size: 30px; }
+      .form-grid { grid-template-columns: 1fr; }
       button, .button { width: 100%; }
+      .stats { grid-template-columns: 1fr; }
+      .job-top { grid-template-columns: 1fr; }
+      .job-tools { justify-content: stretch; }
+      .tool-button { flex: 1; }
+      .pipeline { grid-template-columns: 1fr 1fr; }
     }
   </style>
-  {% if active %}<meta http-equiv="refresh" content="3">{% endif %}
 </head>
 <body>
-  <main>
-    <h1>Bilibili 中文音频生成器</h1>
-    <p class="sub">粘贴 B 站视频链接，系统会下载音频、识别语言；中文直接保留原音频，英文转写翻译后生成中文朗读 MP3。</p>
-    <div class="badges">
-      <span class="badge">{{ app_version }}</span>
-      <span class="badge">翻译：{{ translation_engine }}</span>
-      <span class="badge">语音：{{ tts_engine }}</span>
-      <span class="badge">音色：{{ tts_voice }}</span>
+  <section class="top-band">
+    <div class="shell">
+      <nav class="nav" aria-label="应用导航">
+        <div class="brand">
+          <div class="brand-mark">LL</div>
+          <div class="brand-name">listen-later-ai</div>
+        </div>
+        <div class="nav-status">
+          <span class="pill">{{ app_version }}</span>
+          <span class="pill">Qwen Translation</span>
+          <span class="pill">Doubao TTS 2.0</span>
+        </div>
+      </nav>
+      <div class="hero">
+        <div>
+          <p class="eyebrow">AI listen-later 工作台</p>
+          <h1>把来不及看的长视频，变成随时可听的中文音频。</h1>
+          <p class="lead">自动下载音频、识别语言、生成中文口播稿，并用豆包语音合成自然中文 MP3。适合把英文访谈、技术演讲和长视频整理成随时可听的内容资产。</p>
+          <div class="signal-row">
+            <span class="signal">Whisper {{ whisper_model }}</span>
+            <span class="signal">{{ translation_engine }} 改写</span>
+            <span class="signal">{{ tts_engine }} 合成</span>
+            <span class="signal">{{ tts_voice }}</span>
+          </div>
+        </div>
+        <div class="visual" aria-label="处理流程预览">
+          <div class="wave-title">
+            <span>Live Audio Pipeline</span>
+            <span class="wave-badge">Ready</span>
+          </div>
+          <div class="wave">
+            <span class="bar" style="--h: 34%"></span><span class="bar" style="--h: 62%"></span><span class="bar" style="--h: 44%"></span><span class="bar" style="--h: 82%"></span><span class="bar" style="--h: 52%"></span><span class="bar" style="--h: 74%"></span><span class="bar" style="--h: 38%"></span><span class="bar" style="--h: 88%"></span><span class="bar" style="--h: 58%"></span><span class="bar" style="--h: 69%"></span><span class="bar" style="--h: 45%"></span><span class="bar" style="--h: 92%"></span><span class="bar" style="--h: 70%"></span><span class="bar" style="--h: 55%"></span><span class="bar" style="--h: 80%"></span><span class="bar" style="--h: 42%"></span><span class="bar" style="--h: 64%"></span><span class="bar" style="--h: 96%"></span><span class="bar" style="--h: 48%"></span><span class="bar" style="--h: 76%"></span><span class="bar" style="--h: 53%"></span><span class="bar" style="--h: 86%"></span><span class="bar" style="--h: 40%"></span><span class="bar" style="--h: 68%"></span><span class="bar" style="--h: 94%"></span><span class="bar" style="--h: 50%"></span><span class="bar" style="--h: 72%"></span><span class="bar" style="--h: 46%"></span><span class="bar" style="--h: 84%"></span><span class="bar" style="--h: 60%"></span><span class="bar" style="--h: 78%"></span><span class="bar" style="--h: 43%"></span><span class="bar" style="--h: 66%"></span><span class="bar" style="--h: 90%"></span>
+          </div>
+          <div class="pipeline">
+            <div class="step"><strong>01</strong>下载音频</div>
+            <div class="step"><strong>02</strong>语音识别</div>
+            <div class="step"><strong>03</strong>中文口播</div>
+            <div class="step"><strong>04</strong>生成 MP3</div>
+          </div>
+        </div>
+      </div>
     </div>
-    <section class="panel">
-      <form method="post" action="{{ url_for('submit') }}">
-        <input name="url" type="url" inputmode="url" value="{{ prefill }}" placeholder="https://www.bilibili.com/video/... 或 https://b23.tv/..." required>
-        <button type="submit">生成音频</button>
-      </form>
-      <div class="jobs">
-        {% for job in jobs %}
-        <div class="job">
-          <div class="meta">
-            <span class="status {{ 'done' if job.status == 'done' else 'failed' if job.status == 'failed' else '' }}">{{ job.status }}</span>
-            <span>{{ job.stage }}</span>
-            <span>{{ job.message }}</span>
+  </section>
+
+  <main class="shell">
+    <div class="workbench">
+      <section>
+        <div class="creator">
+          <div class="section-head">
+            <div>
+              <h2 class="section-title">创建新音频</h2>
+              <p class="section-note">粘贴 Bilibili 长链接或 b23.tv 短链接，任务会在后台排队处理；历史音频会自动显示在下方。</p>
+            </div>
+          </div>
+          <form id="submit-form" class="form-grid">
+            <input id="url-input" name="url" type="url" inputmode="url" value="{{ prefill }}" placeholder="https://www.bilibili.com/video/... 或 https://b23.tv/..." required>
+            <button id="submit-button" class="primary-action" type="submit">生成音频</button>
+          </form>
+          <div id="form-status" class="status-line"></div>
+          <div class="stats" aria-label="任务概览">
+            <div class="metric"><div class="metric-label">进行中</div><div class="metric-value" id="count-active">0</div></div>
+            <div class="metric"><div class="metric-label">已完成</div><div class="metric-value" id="count-done">0</div></div>
+            <div class="metric"><div class="metric-label">失败</div><div class="metric-value" id="count-failed">0</div></div>
+          </div>
+        </div>
+        <div class="jobs" id="jobs"></div>
+      </section>
+
+      <aside class="side">
+        <section class="side-panel">
+          <h2 class="section-title">运行配置</h2>
+          <ul class="quick-list">
+            <li><strong>版本</strong> {{ app_version }}</li>
+            <li><strong>翻译</strong> {{ translation_engine }}</li>
+            <li><strong>语音</strong> {{ tts_engine }}</li>
+            <li><strong>音色</strong> {{ tts_voice }}</li>
+            <li><strong>识别</strong> {{ whisper_model }} / {{ whisper_device }}</li>
+          </ul>
+        </section>
+        <section class="side-panel">
+          <h2 class="section-title">任务管理</h2>
+          <div class="actions">
+            <button class="button ghost" id="refresh-button" type="button">刷新状态</button>
+            <button class="button danger" id="clear-button" type="button">清空已结束</button>
+          </div>
+          <div class="divider"></div>
+          <div id="poll-status" class="status-line">等待刷新</div>
+        </section>
+      </aside>
+    </div>
+  </main>
+  <script>
+    const jobsEl = document.querySelector("#jobs");
+    const form = document.querySelector("#submit-form");
+    const input = document.querySelector("#url-input");
+    const submitButton = document.querySelector("#submit-button");
+    const formStatus = document.querySelector("#form-status");
+    const pollStatus = document.querySelector("#poll-status");
+    const refreshButton = document.querySelector("#refresh-button");
+    const clearButton = document.querySelector("#clear-button");
+    const counts = {
+      active: document.querySelector("#count-active"),
+      done: document.querySelector("#count-done"),
+      failed: document.querySelector("#count-failed"),
+    };
+
+    function escapeHtml(value) {
+      return String(value ?? "").replace(/[&<>"']/g, (char) => ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#039;",
+      }[char]));
+    }
+
+    function formatDuration(seconds) {
+      const value = Math.max(0, Math.floor(seconds || 0));
+      const mins = Math.floor(value / 60);
+      const secs = value % 60;
+      if (mins <= 0) return `${secs}s`;
+      return `${mins}m ${String(secs).padStart(2, "0")}s`;
+    }
+
+    function statusLabel(status) {
+      return {
+        queued: "排队中",
+        running: "处理中",
+        done: "已完成",
+        failed: "失败",
+      }[status] || status;
+    }
+
+    function fileLinks(job) {
+      if (!job.result) return "";
+      const links = [];
+      if (job.result.audio_url) links.push(`<a class="button" href="${job.result.audio_url}">下载音频</a>`);
+      if (job.result.translation_url) links.push(`<a class="button ghost" href="${job.result.translation_url}">查看译文</a>`);
+      if (job.result.transcript_url) links.push(`<a class="button ghost" href="${job.result.transcript_url}">查看转写</a>`);
+      return links.length ? `<div class="actions">${links.join("")}</div>` : "";
+    }
+
+    function renderJob(job) {
+      const statusClass = escapeHtml(job.status || "");
+      const elapsed = formatDuration(job.elapsed_seconds);
+      const title = job.title || job.url;
+      const restored = job.restored ? `<span>历史记录</span>` : "";
+      const audio = job.result && job.result.audio_url
+        ? `<audio controls src="${job.result.audio_url}"></audio>`
+        : "";
+      const error = job.error
+        ? `<details class="error-box"><summary>错误详情</summary><pre>${escapeHtml(job.error)}</pre></details>`
+        : "";
+      return `
+        <article class="job" data-job-id="${escapeHtml(job.id)}">
+          <div class="job-top">
+            <div>
+              <h3 class="job-title">${escapeHtml(title)}</h3>
+              <div class="meta">
+                <span class="status ${statusClass}">${statusLabel(job.status)}</span>
+                ${restored}
+                <span>${escapeHtml(job.stage)}</span>
+                <span>${escapeHtml(job.message)}</span>
+                <span>耗时 ${elapsed}</span>
+                ${job.result ? `<span>语言 ${escapeHtml(job.result.language)}</span>` : ""}
+              </div>
+            </div>
+            <div class="job-tools">
+              <button class="tool-button" type="button" data-copy="${escapeHtml(job.restored ? title : job.url)}">复制${job.restored ? "标题" : "链接"}</button>
+              ${job.restored ? "" : `<button class="tool-button" type="button" data-retry="${escapeHtml(job.url)}">重新生成</button>`}
+            </div>
           </div>
           <div class="progress-row">
-            <div class="progress-track"><div class="progress-fill" style="--progress: {{ job.progress }}%"></div></div>
-            <div class="progress-number">{{ job.progress }}%</div>
+            <div class="progress-track"><div class="progress-fill" style="--progress: ${Number(job.progress || 0)}%"></div></div>
+            <div class="progress-number">${Number(job.progress || 0)}%</div>
           </div>
-          <div class="url">{{ job.url }}</div>
-          {% if job.status == 'done' and job.result %}
-            <audio controls src="{{ url_for('job_file', job_id=job.id, kind='audio') }}"></audio>
-            <div class="actions">
-              <a class="button" href="{{ url_for('job_file', job_id=job.id, kind='audio') }}">下载音频</a>
-              {% if job.result.translated_path %}
-              <a class="button ghost" href="{{ url_for('job_file', job_id=job.id, kind='translation') }}">查看译文</a>
-              {% endif %}
-              <a class="button ghost" href="{{ url_for('job_file', job_id=job.id, kind='transcript') }}">查看转写</a>
-            </div>
-          {% endif %}
-          {% if job.error %}<div class="url failed">{{ job.error }}</div>{% endif %}
-        </div>
-        {% endfor %}
-      </div>
-    </section>
-  </main>
+          ${audio}
+          ${fileLinks(job)}
+          ${error}
+        </article>
+      `;
+    }
+
+    function renderJobs(jobs) {
+      const active = jobs.filter((job) => job.status === "queued" || job.status === "running").length;
+      counts.active.textContent = active;
+      counts.done.textContent = jobs.filter((job) => job.status === "done").length;
+      counts.failed.textContent = jobs.filter((job) => job.status === "failed").length;
+      if (!jobs.length) {
+        jobsEl.innerHTML = `<div class="empty">暂无任务</div>`;
+        return;
+      }
+      jobsEl.innerHTML = jobs.map(renderJob).join("");
+    }
+
+    async function refreshJobs() {
+      try {
+        const response = await fetch("{{ url_for('api_jobs') }}", { cache: "no-store" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        renderJobs(data.jobs || []);
+        pollStatus.textContent = `已刷新 ${new Date().toLocaleTimeString()}`;
+        pollStatus.classList.remove("bad");
+      } catch (error) {
+        pollStatus.textContent = `刷新失败：${error.message}`;
+        pollStatus.classList.add("bad");
+      }
+    }
+
+    async function submitUrl(url) {
+      const formData = new FormData();
+      formData.set("url", url);
+      const response = await fetch("{{ url_for('api_create_job') }}", {
+        method: "POST",
+        body: formData,
+      });
+      if (!response.ok) {
+        const text = await response.text();
+        throw new Error(text || `HTTP ${response.status}`);
+      }
+      return response.json();
+    }
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const url = input.value.trim();
+      if (!url) return;
+      submitButton.disabled = true;
+      formStatus.textContent = "已提交，正在加入队列";
+      formStatus.classList.remove("bad");
+      try {
+        await submitUrl(url);
+        input.value = "";
+        await refreshJobs();
+        formStatus.textContent = "任务已创建";
+      } catch (error) {
+        formStatus.textContent = `提交失败：${error.message}`;
+        formStatus.classList.add("bad");
+      } finally {
+        submitButton.disabled = false;
+      }
+    });
+
+    jobsEl.addEventListener("click", async (event) => {
+      const copyButton = event.target.closest("[data-copy]");
+      const retryButton = event.target.closest("[data-retry]");
+      if (copyButton) {
+        await navigator.clipboard.writeText(copyButton.dataset.copy);
+        pollStatus.textContent = "链接已复制";
+      }
+      if (retryButton) {
+        await submitUrl(retryButton.dataset.retry);
+        await refreshJobs();
+        pollStatus.textContent = "已重新提交";
+      }
+    });
+
+    refreshButton.addEventListener("click", refreshJobs);
+    clearButton.addEventListener("click", async () => {
+      const response = await fetch("{{ url_for('api_clear_finished_jobs') }}", { method: "POST" });
+      if (response.ok) await refreshJobs();
+    });
+
+    refreshJobs();
+    setInterval(refreshJobs, 3000);
+  </script>
 </body>
 </html>
 """
@@ -300,6 +859,8 @@ def run_job(job_id: str) -> None:
             job.url,
             OUTPUT_DIR,
             model_size=MODEL_SIZE,
+            device=WHISPER_DEVICE,
+            compute_type=WHISPER_COMPUTE_TYPE,
             progress_callback=lambda stage, message, progress: update_job(job_id, stage, message, progress),
         )
         with jobs_lock:
@@ -329,6 +890,9 @@ def index() -> str:
         active=active,
         prefill=request.args.get("url", ""),
         app_version=APP_VERSION,
+        whisper_model=MODEL_SIZE,
+        whisper_device=WHISPER_DEVICE,
+        whisper_compute_type=WHISPER_COMPUTE_TYPE,
         translation_engine=os.getenv("TRANSLATION_ENGINE", "google"),
         tts_engine=os.getenv("TTS_ENGINE", "edge"),
         tts_voice=os.getenv("VOLCENGINE_TTS_VOICE_TYPE", "zh-CN-XiaoxiaoNeural"),
@@ -359,6 +923,120 @@ def create_job(url: str) -> str:
     return job_id
 
 
+def is_source_audio(path: Path) -> bool:
+    return path.suffix.lower() == ".mp3" and path.name != "translated_zh.mp3" and path.stat().st_size > 0
+
+
+def infer_title_from_audio(path: Path | None, fallback: str) -> str:
+    if not path:
+        return fallback
+    title = path.stem
+    for marker in ("_BV", "-BV"):
+        if marker in title:
+            title = title.split(marker, 1)[0]
+            break
+    return title.strip(" _-") or fallback
+
+
+def infer_title_from_text(path: Path | None) -> str | None:
+    if not path or not path.exists():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not text:
+        return None
+    first = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    if not first:
+        return None
+    return first[:56] + ("..." if len(first) > 56 else "")
+
+
+def restore_history_from_outputs() -> None:
+    if not OUTPUT_DIR.exists():
+        return
+    restored: list[Job] = []
+    for job_dir in OUTPUT_DIR.iterdir():
+        if not job_dir.is_dir() or job_dir.name in {"hf_cache", "api_test"}:
+            continue
+        transcript_path = job_dir / "transcript.txt"
+        translated_path = job_dir / "translated_zh.txt"
+        translated_audio = job_dir / "translated_zh.mp3"
+        source_candidates = sorted(
+            [path for path in job_dir.iterdir() if path.is_file() and is_source_audio(path)],
+            key=lambda item: item.stat().st_mtime,
+            reverse=True,
+        )
+        source_audio = source_candidates[0] if source_candidates else translated_audio
+        if not source_audio.exists() or not transcript_path.exists():
+            continue
+        output_audio = translated_audio if translated_audio.exists() and translated_audio.stat().st_size > 0 else source_audio
+        translated = translated_path if translated_path.exists() else None
+        language = "unknown"
+        if translated:
+            language = "en"
+        result = ProcessResult(
+            source_audio=source_audio,
+            transcript_path=transcript_path,
+            translated_path=translated,
+            output_audio=output_audio,
+            language=language,
+        )
+        updated_at = max(path.stat().st_mtime for path in [source_audio, transcript_path, output_audio] if path.exists())
+        restored.append(
+            Job(
+                id=job_dir.name,
+                url=f"历史记录 / {job_dir.name}",
+                status="done",
+                stage="restored",
+                message="已从本地输出目录恢复",
+                progress=100,
+                created_at=job_dir.stat().st_ctime,
+                updated_at=updated_at,
+                result=result,
+                title=(
+                    infer_title_from_audio(source_audio if source_candidates else None, job_dir.name)
+                    if source_candidates
+                    else infer_title_from_text(translated or transcript_path) or job_dir.name
+                ),
+                restored=True,
+            )
+        )
+    with jobs_lock:
+        for job in restored:
+            jobs.setdefault(job.id, job)
+
+
+def serialize_job(job: Job) -> dict:
+    result = None
+    if job.result:
+        result = {
+            "language": job.result.language,
+            "output_audio": str(job.result.output_audio),
+            "transcript_path": str(job.result.transcript_path),
+            "translated_path": str(job.result.translated_path) if job.result.translated_path else None,
+            "audio_url": url_for("job_file", job_id=job.id, kind="audio"),
+            "transcript_url": url_for("job_file", job_id=job.id, kind="transcript"),
+            "translation_url": url_for("job_file", job_id=job.id, kind="translation") if job.result.translated_path else None,
+        }
+    return {
+        "id": job.id,
+        "url": job.url,
+        "title": job.title or job.url,
+        "status": job.status,
+        "stage": job.stage,
+        "message": job.message,
+        "progress": job.progress,
+        "error": job.error,
+        "restored": job.restored,
+        "created_at": job.created_at,
+        "updated_at": job.updated_at,
+        "elapsed_seconds": round((job.updated_at if job.status in {"done", "failed"} else time.time()) - job.created_at),
+        "result": result,
+    }
+
+
 @app.get("/files/<job_id>/<kind>")
 def job_file(job_id: str, kind: str):
     with jobs_lock:
@@ -381,28 +1059,34 @@ def job_file(job_id: str, kind: str):
 @app.get("/api/jobs")
 def api_jobs() -> Response:
     with jobs_lock:
-        payload = []
-        for job in jobs.values():
-            payload.append(
-                {
-                    "id": job.id,
-                    "url": job.url,
-                    "status": job.status,
-                    "stage": job.stage,
-                    "message": job.message,
-                    "progress": job.progress,
-                    "error": job.error,
-                    "result": {
-                        "language": job.result.language,
-                        "output_audio": str(job.result.output_audio),
-                        "transcript_path": str(job.result.transcript_path),
-                        "translated_path": str(job.result.translated_path) if job.result.translated_path else None,
-                    }
-                    if job.result
-                    else None,
-                }
-            )
+        ordered = sorted(jobs.values(), key=lambda item: item.created_at, reverse=True)
+        payload = [serialize_job(job) for job in ordered]
     return jsonify({"jobs": payload})
+
+
+@app.post("/api/jobs")
+def api_create_job() -> Response:
+    if request.is_json:
+        payload = request.get_json(silent=True) or {}
+        url = str(payload.get("url") or "").strip()
+    else:
+        url = (request.form.get("url") or "").strip()
+    if not url:
+        return jsonify({"error": "URL is required"}), 400
+    job_id = create_job(url)
+    with jobs_lock:
+        job = jobs[job_id]
+        payload = serialize_job(job)
+    return jsonify({"job": payload}), 201
+
+
+@app.post("/api/jobs/clear-finished")
+def api_clear_finished_jobs() -> Response:
+    with jobs_lock:
+        removed = [job_id for job_id, job in jobs.items() if job.status in {"done", "failed"}]
+        for job_id in removed:
+            del jobs[job_id]
+    return jsonify({"removed": removed})
 
 
 @app.get("/api/health")
@@ -411,6 +1095,9 @@ def api_health() -> Response:
         {
             "app": "bilibili-audio-web",
             "version": APP_VERSION,
+            "whisper_model": MODEL_SIZE,
+            "whisper_device": WHISPER_DEVICE,
+            "whisper_compute_type": WHISPER_COMPUTE_TYPE,
             "translation_engine": os.getenv("TRANSLATION_ENGINE", "google"),
             "tts_engine": os.getenv("TTS_ENGINE", "edge"),
             "tts_voice": os.getenv("VOLCENGINE_TTS_VOICE_TYPE", "zh-CN-XiaoxiaoNeural"),
@@ -419,6 +1106,7 @@ def api_health() -> Response:
 
 
 if __name__ == "__main__":
+    restore_history_from_outputs()
     lan_ip = get_lan_ip()
     print(f"Local: http://127.0.0.1:{PORT}")
     print(f"Phone on same Wi-Fi: http://{lan_ip}:{PORT}")

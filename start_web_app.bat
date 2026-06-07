@@ -34,18 +34,30 @@ if errorlevel 1 (
   )
 )
 
-set "PORT_PID="
-for /f "tokens=5" %%P in ('netstat -ano ^| findstr /R /C:":%APP_PORT% .*LISTENING"') do set "PORT_PID=%%P"
-if defined PORT_PID (
+set "PORT_PIDS="
+for /f "tokens=5" %%P in ('netstat -ano ^| findstr /R /C:":%APP_PORT% .*LISTENING"') do (
+  echo !PORT_PIDS! | findstr /C:" %%P " >nul
+  if errorlevel 1 set "PORT_PIDS=!PORT_PIDS! %%P "
+)
+if defined PORT_PIDS (
   echo.
-  echo Port %APP_PORT% is already occupied by process %PORT_PID%.
+  echo Port %APP_PORT% is already occupied by process IDs:%PORT_PIDS%
   echo If the browser still shows the old page, this is probably the old service.
   set /p "KILL_OLD=Stop this old service and start the new one? [Y/N] "
   if /i "!KILL_OLD!"=="Y" (
-    taskkill /PID %PORT_PID% /F
-    if errorlevel 1 (
+    for %%P in (!PORT_PIDS!) do (
+      echo Stopping process %%P...
+      taskkill /PID %%P /F
+      if errorlevel 1 (
+        echo.
+        echo WARNING: Could not stop process %%P.
+      )
+    )
+    timeout /t 2 /nobreak >nul
+    netstat -ano | findstr /R /C:":%APP_PORT% .*LISTENING" >nul
+    if not errorlevel 1 (
       echo.
-      echo ERROR: Could not stop process %PORT_PID%.
+      echo ERROR: Port %APP_PORT% is still occupied.
       echo Close the old command window manually, then run this bat again.
       pause
       exit /b 1
@@ -60,6 +72,15 @@ if defined PORT_PID (
 
 echo.
 echo Starting service...
+echo Verifying Python will load the new web_app.py...
+"%PYTHON_EXE%" -B -c "import web_app; print('Loaded:', web_app.__file__); print('Version:', getattr(web_app, 'APP_VERSION', 'missing')); print('Has /api/health:', any(str(rule) == '/api/health' for rule in web_app.app.url_map.iter_rules()))"
+if errorlevel 1 (
+  echo.
+  echo ERROR: Could not import the current web_app.py.
+  pause
+  exit /b 1
+)
+echo.
 echo Open this on this computer:
 echo   http://127.0.0.1:%APP_PORT%
 echo Check backend version:
