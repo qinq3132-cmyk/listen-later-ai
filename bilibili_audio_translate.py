@@ -13,6 +13,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
@@ -379,11 +380,7 @@ def translate_chunk_with_qwen(chunk: str) -> str:
         "messages": [
             {
                 "role": "system",
-                "content": (
-                    "你是专业的英文播客中文本地化编辑。把英文访谈转写稿改写成自然中文口播稿。"
-                    "不要逐字直译；保留原意、人物观点和技术术语；删除口吃、重复和无意义填充词；"
-                    "长句拆短，让中文适合朗读，像中文播客主持人在自然讲述。只输出中文稿。"
-                ),
+                "content": translation_system_prompt(),
             },
             {"role": "user", "content": chunk},
         ],
@@ -714,6 +711,58 @@ def synthesize_chinese_audio(
 def write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+
+
+def read_text_if_exists(path: Path) -> str | None:
+    if not path.exists() or path.stat().st_size <= 0:
+        return None
+    return path.read_text(encoding="utf-8").strip()
+
+
+def read_language(job_dir: Path, translated_path: Path) -> str | None:
+    language_text = read_text_if_exists(job_dir / "language.txt")
+    if language_text:
+        return language_text.splitlines()[0].strip().lower()
+    if translated_path.exists():
+        return "en"
+    return None
+
+
+def load_glossary() -> str:
+    glossary_path = Path(os.getenv("TRANSLATION_GLOSSARY_PATH", "glossary.txt"))
+    text = read_text_if_exists(glossary_path)
+    if not text:
+        return ""
+    lines = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+    return "\n".join(lines[:200])
+
+
+def translation_system_prompt() -> str:
+    style = os.getenv("TRANSLATION_STYLE", "podcast").strip().lower()
+    prompts = {
+        "faithful": (
+            "你是专业英中翻译。请忠实翻译英文转写稿，保留原意、人物观点和技术术语。"
+            "表达要自然，但不要增删重要信息。只输出中文。"
+        ),
+        "summary": (
+            "你是中文播客编辑。请把英文转写稿压缩改写为中文精简口播稿，保留核心观点、关键事实和技术术语，"
+            "删除重复、跑题和弱信息。只输出中文。"
+        ),
+        "tech": (
+            "你是科技访谈中文本地化编辑。请把英文技术访谈转写稿改写成自然中文口播稿。"
+            "准确处理芯片、AI、软件、商业和研究术语；长句拆短；删除口吃和重复；保持逻辑清晰。只输出中文。"
+        ),
+        "podcast": (
+            "你是专业的英文播客中文本地化编辑。把英文访谈转写稿改写成自然中文口播稿。"
+            "不要逐字直译；保留原意、人物观点和技术术语；删除口吃、重复和无意义填充词；"
+            "长句拆短，让中文适合朗读，像中文播客主持人在自然讲述。只输出中文稿。"
+        ),
+    }
+    prompt = prompts.get(style, prompts["podcast"])
+    glossary = load_glossary()
+    if glossary:
+        prompt += "\n\n请优先遵守以下术语表：\n" + glossary
+    return prompt
 
 
 def process_input(
