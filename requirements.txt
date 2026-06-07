@@ -1,0 +1,6 @@
+yt-dlp>=2025.6.9
+faster-whisper>=1.1.1
+deep-translator>=1.11.4
+edge-tts>=7.0.0
+imageio-ffmpeg>=0.6.0
+Flask>=3.1.0
