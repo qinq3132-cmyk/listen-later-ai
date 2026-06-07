@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import socket
+import sqlite3
 import threading
 import time
 import uuid
@@ -17,6 +18,7 @@ from bilibili_audio_translate import ProcessResult, load_env_file, process_input
 load_env_file()
 
 OUTPUT_DIR = Path("outputs")
+DB_PATH = OUTPUT_DIR / "listen_later_ai.sqlite3"
 MODEL_SIZE = os.getenv("WHISPER_MODEL_SIZE", "medium")
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cuda")
 WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "float16")
@@ -44,6 +46,158 @@ class Job:
     error: str | None = None
     title: str | None = None
     restored: bool = False
+
+
+def now_ts() -> float:
+    return time.time()
+
+
+def db_connect() -> sqlite3.Connection:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    with db_connect() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                title TEXT,
+                status TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                message TEXT NOT NULL,
+                progress INTEGER NOT NULL,
+                language TEXT,
+                source_audio_path TEXT,
+                transcript_path TEXT,
+                translated_path TEXT,
+                output_audio_path TEXT,
+                error TEXT,
+                restored INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+
+
+def result_from_row(row: sqlite3.Row) -> ProcessResult | None:
+    output_audio = row["output_audio_path"]
+    transcript = row["transcript_path"]
+    source_audio = row["source_audio_path"] or output_audio
+    if not output_audio or not transcript or not source_audio:
+        return None
+    output_path = Path(output_audio)
+    transcript_path = Path(transcript)
+    source_path = Path(source_audio)
+    if not output_path.exists() or not transcript_path.exists() or not source_path.exists():
+        return None
+    translated = Path(row["translated_path"]) if row["translated_path"] else None
+    if translated and not translated.exists():
+        translated = None
+    return ProcessResult(
+        source_audio=source_path,
+        transcript_path=transcript_path,
+        translated_path=translated,
+        output_audio=output_path,
+        language=row["language"] or "unknown",
+    )
+
+
+def job_from_row(row: sqlite3.Row) -> Job:
+    result = result_from_row(row)
+    return Job(
+        id=row["id"],
+        url=row["url"],
+        status=row["status"],
+        stage=row["stage"],
+        message=row["message"],
+        progress=int(row["progress"]),
+        created_at=float(row["created_at"]),
+        updated_at=float(row["updated_at"]),
+        result=result,
+        error=row["error"],
+        title=row["title"],
+        restored=bool(row["restored"]),
+    )
+
+
+def save_job(job: Job) -> None:
+    result = job.result
+    with db_connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO jobs (
+                id, url, title, status, stage, message, progress, language,
+                source_audio_path, transcript_path, translated_path, output_audio_path,
+                error, restored, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                url=excluded.url,
+                title=excluded.title,
+                status=excluded.status,
+                stage=excluded.stage,
+                message=excluded.message,
+                progress=excluded.progress,
+                language=excluded.language,
+                source_audio_path=excluded.source_audio_path,
+                transcript_path=excluded.transcript_path,
+                translated_path=excluded.translated_path,
+                output_audio_path=excluded.output_audio_path,
+                error=excluded.error,
+                restored=excluded.restored,
+                updated_at=excluded.updated_at
+            """,
+            (
+                job.id,
+                job.url,
+                job.title,
+                job.status,
+                job.stage,
+                job.message,
+                job.progress,
+                result.language if result else None,
+                str(result.source_audio) if result else None,
+                str(result.transcript_path) if result else None,
+                str(result.translated_path) if result and result.translated_path else None,
+                str(result.output_audio) if result else None,
+                job.error,
+                1 if job.restored else 0,
+                job.created_at,
+                job.updated_at,
+            ),
+        )
+
+
+def load_jobs_from_db() -> None:
+    init_db()
+    with db_connect() as conn:
+        rows = conn.execute("SELECT * FROM jobs ORDER BY created_at DESC").fetchall()
+    with jobs_lock:
+        needs_save: list[Job] = []
+        for row in rows:
+            job = job_from_row(row)
+            if job.status == "running":
+                job.status = "failed"
+                job.stage = "interrupted"
+                job.message = "服务重启后任务中断"
+                job.error = job.error or "任务在服务重启时中断，请重新生成。"
+                job.updated_at = now_ts()
+                needs_save.append(job)
+            jobs[job.id] = job
+    for job in needs_save:
+        save_job(job)
+
+
+def delete_jobs_from_db(job_ids: list[str]) -> None:
+    if not job_ids:
+        return
+    with db_connect() as conn:
+        conn.executemany("DELETE FROM jobs WHERE id = ?", [(job_id,) for job_id in job_ids])
 
 
 PAGE = """
@@ -751,7 +905,16 @@ PAGE = """
       jobsEl.innerHTML = jobs.map(renderJob).join("");
     }
 
-    async function refreshJobs() {
+    function hasPlayingAudio() {
+      return Array.from(document.querySelectorAll("audio")).some((audio) => !audio.paused && !audio.ended);
+    }
+
+    async function refreshJobs(options = {}) {
+      if (options.auto && hasPlayingAudio()) {
+        pollStatus.textContent = "正在播放音频，已暂停自动刷新";
+        pollStatus.classList.remove("bad");
+        return;
+      }
       try {
         const response = await fetch("{{ url_for('api_jobs') }}", { cache: "no-store" });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -820,7 +983,7 @@ PAGE = """
     });
 
     refreshJobs();
-    setInterval(refreshJobs, 3000);
+    setInterval(() => refreshJobs({ auto: true }), 3000);
   </script>
 </body>
 </html>
@@ -843,6 +1006,7 @@ def update_job(job_id: str, stage: str, message: str, progress: int) -> None:
         job.message = message
         job.progress = max(job.progress, max(0, min(100, int(progress))))
         job.updated_at = time.time()
+        save_job(job)
 
 
 def run_job(job_id: str) -> None:
@@ -853,6 +1017,7 @@ def run_job(job_id: str) -> None:
         job.message = "开始处理"
         job.progress = 1
         job.updated_at = time.time()
+        save_job(job)
 
     try:
         result = process_input(
@@ -869,7 +1034,9 @@ def run_job(job_id: str) -> None:
             job.message = f"已完成，检测语言：{result.language}"
             job.progress = 100
             job.result = result
+            job.title = job.title or infer_title_from_audio(result.source_audio, job.url)
             job.updated_at = time.time()
+            save_job(job)
     except Exception as exc:
         with jobs_lock:
             job.status = "failed"
@@ -877,6 +1044,7 @@ def run_job(job_id: str) -> None:
             job.message = "处理失败"
             job.error = str(exc)
             job.updated_at = time.time()
+            save_job(job)
 
 
 @app.get("/")
@@ -906,12 +1074,25 @@ def submit() -> Response:
     return redirect(url_for("index"))
 
 
+def add_token_is_valid() -> bool:
+    expected = os.getenv("LISTEN_LATER_ADD_TOKEN", "").strip()
+    if not expected:
+        return True
+    supplied = request.args.get("token", "").strip() or request.headers.get("X-Listen-Later-Token", "").strip()
+    return supplied == expected
+
+
 @app.get("/add")
 def add_from_query() -> Response:
+    if not add_token_is_valid():
+        return "Unauthorized", 401
     url = request.args.get("url", "").strip()
     if not url:
-        return redirect(url_for("index"))
-    create_job(url)
+        return "Missing url", 400
+    job_id = create_job(url)
+    accept = request.headers.get("Accept", "")
+    if "application/json" in accept or request.args.get("format") == "json":
+        return jsonify({"job_id": job_id, "status": "queued"})
     return redirect(url_for("index"))
 
 
@@ -919,6 +1100,7 @@ def create_job(url: str) -> str:
     job_id = uuid.uuid4().hex[:12]
     with jobs_lock:
         jobs[job_id] = Job(id=job_id, url=url)
+        save_job(jobs[job_id])
     executor.submit(run_job, job_id)
     return job_id
 
@@ -1006,6 +1188,8 @@ def restore_history_from_outputs() -> None:
     with jobs_lock:
         for job in restored:
             jobs.setdefault(job.id, job)
+    for job in restored:
+        save_job(job)
 
 
 def serialize_job(job: Job) -> dict:
@@ -1086,6 +1270,7 @@ def api_clear_finished_jobs() -> Response:
         removed = [job_id for job_id, job in jobs.items() if job.status in {"done", "failed"}]
         for job_id in removed:
             del jobs[job_id]
+    delete_jobs_from_db(removed)
     return jsonify({"removed": removed})
 
 
@@ -1106,6 +1291,8 @@ def api_health() -> Response:
 
 
 if __name__ == "__main__":
+    init_db()
+    load_jobs_from_db()
     restore_history_from_outputs()
     lan_ip = get_lan_ip()
     print(f"Local: http://127.0.0.1:{PORT}")
