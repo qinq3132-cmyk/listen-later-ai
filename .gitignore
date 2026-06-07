@@ -2,3 +2,4 @@
 outputs/
 __pycache__/
 *.pyc
+push_to_github_with_token.bat
