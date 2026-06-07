@@ -4,19 +4,23 @@ import socket
 import threading
 import time
 import uuid
+import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from flask import Flask, Response, jsonify, redirect, render_template_string, request, send_file, url_for
 
-from bilibili_audio_translate import ProcessResult, process_input
+from bilibili_audio_translate import ProcessResult, load_env_file, process_input
 
 
 OUTPUT_DIR = Path("outputs")
 MODEL_SIZE = "small"
 HOST = "0.0.0.0"
-PORT = 7860
+PORT = int(os.getenv("PORT", "7860"))
+APP_VERSION = "Qwen + Doubao 新版"
+
+load_env_file()
 
 app = Flask(__name__)
 executor = ThreadPoolExecutor(max_workers=1)
@@ -44,7 +48,7 @@ PAGE = """
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Bilibili 中文音频生成器</title>
+  <title>Bilibili 中文音频生成器 - {{ app_version }}</title>
   <style>
     :root {
       color-scheme: light;
@@ -81,6 +85,24 @@ PAGE = """
       color: var(--muted);
       font-size: 15px;
       line-height: 1.6;
+    }
+    .badges {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin: 0 0 18px;
+    }
+    .badge {
+      display: inline-flex;
+      min-height: 28px;
+      align-items: center;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      padding: 0 10px;
+      background: #fff;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 600;
     }
     .panel {
       background: var(--panel);
@@ -201,6 +223,12 @@ PAGE = """
   <main>
     <h1>Bilibili 中文音频生成器</h1>
     <p class="sub">粘贴 B 站视频链接，系统会下载音频、识别语言；中文直接保留原音频，英文转写翻译后生成中文朗读 MP3。</p>
+    <div class="badges">
+      <span class="badge">{{ app_version }}</span>
+      <span class="badge">翻译：{{ translation_engine }}</span>
+      <span class="badge">语音：{{ tts_engine }}</span>
+      <span class="badge">音色：{{ tts_voice }}</span>
+    </div>
     <section class="panel">
       <form method="post" action="{{ url_for('submit') }}">
         <input name="url" type="url" inputmode="url" value="{{ prefill }}" placeholder="https://www.bilibili.com/video/... 或 https://b23.tv/..." required>
@@ -295,7 +323,16 @@ def index() -> str:
     with jobs_lock:
         ordered = sorted(jobs.values(), key=lambda item: item.created_at, reverse=True)
         active = any(job.status in {"queued", "running"} for job in ordered)
-    return render_template_string(PAGE, jobs=ordered, active=active, prefill=request.args.get("url", ""))
+    return render_template_string(
+        PAGE,
+        jobs=ordered,
+        active=active,
+        prefill=request.args.get("url", ""),
+        app_version=APP_VERSION,
+        translation_engine=os.getenv("TRANSLATION_ENGINE", "google"),
+        tts_engine=os.getenv("TTS_ENGINE", "edge"),
+        tts_voice=os.getenv("VOLCENGINE_TTS_VOICE_TYPE", "zh-CN-XiaoxiaoNeural"),
+    )
 
 
 @app.post("/submit")
@@ -366,6 +403,19 @@ def api_jobs() -> Response:
                 }
             )
     return jsonify({"jobs": payload})
+
+
+@app.get("/api/health")
+def api_health() -> Response:
+    return jsonify(
+        {
+            "app": "bilibili-audio-web",
+            "version": APP_VERSION,
+            "translation_engine": os.getenv("TRANSLATION_ENGINE", "google"),
+            "tts_engine": os.getenv("TTS_ENGINE", "edge"),
+            "tts_voice": os.getenv("VOLCENGINE_TTS_VOICE_TYPE", "zh-CN-XiaoxiaoNeural"),
+        }
+    )
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ chcp 65001 >nul
 cd /d "%~dp0"
 
 set "PYTHON_EXE=E:\anaconda\python.exe"
+set "APP_PORT=7860"
 
 echo ==========================================
 echo Bilibili Chinese Audio Web App
@@ -33,15 +34,42 @@ if errorlevel 1 (
   )
 )
 
+set "PORT_PID="
+for /f "tokens=5" %%P in ('netstat -ano ^| findstr /R /C:":%APP_PORT% .*LISTENING"') do set "PORT_PID=%%P"
+if defined PORT_PID (
+  echo.
+  echo Port %APP_PORT% is already occupied by process %PORT_PID%.
+  echo If the browser still shows the old page, this is probably the old service.
+  set /p "KILL_OLD=Stop this old service and start the new one? [Y/N] "
+  if /i "%KILL_OLD%"=="Y" (
+    taskkill /PID %PORT_PID% /F
+    if errorlevel 1 (
+      echo.
+      echo ERROR: Could not stop process %PORT_PID%.
+      echo Close the old command window manually, then run this bat again.
+      pause
+      exit /b 1
+    )
+  ) else (
+    echo.
+    echo Start cancelled. Close the old service or choose another port.
+    pause
+    exit /b 1
+  )
+)
+
 echo.
 echo Starting service...
 echo Open this on this computer:
-echo   http://127.0.0.1:7860
+echo   http://127.0.0.1:%APP_PORT%
+echo Check backend version:
+echo   http://127.0.0.1:%APP_PORT%/api/health
 echo.
 echo Keep this window open while using the web app.
 echo.
 
-"%PYTHON_EXE%" -u web_app.py
+set "PORT=%APP_PORT%"
+"%PYTHON_EXE%" -B -u web_app.py
 
 echo.
 echo Service stopped. If there is an error above, send it to Codex.
