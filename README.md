@@ -51,6 +51,7 @@ VOLCENGINE_TTS_VOICE_TYPE=zh_female_vv_uranus_bigtts
 
 TRANSLATION_ENGINE=qwen
 TTS_ENGINE=doubao
+TRANSLATION_STYLE=podcast
 ```
 
 Then run:
@@ -62,9 +63,12 @@ python bilibili_audio_translate.py "https://www.bilibili.com/video/BVxxxxxx" --t
 Optional settings:
 
 ```text
-VOLCENGINE_TTS_SPEED=1.0
+VOLCENGINE_TTS_SPEED=0.85
 VOLCENGINE_TTS_VOLUME=1.0
 VOLCENGINE_TTS_PITCH=1.0
+QWEN_TRANSLATE_WORKERS=2
+VOLCENGINE_TTS_WORKERS=3
+LISTEN_LATER_ADD_TOKEN=your-phone-shortcut-token
 
 WHISPER_MODEL_SIZE=medium
 WHISPER_DEVICE=cuda
@@ -74,11 +78,16 @@ WHISPER_COMPUTE_TYPE=float16
 Behavior:
 
 - Whisper uses `medium + cuda + float16` by default when these settings are present, which is recommended for an NVIDIA GPU.
+- On Windows, the app auto-adds CUDA/cuDNN DLL folders from existing conda Torch environments when CTranslate2 cannot find `cublas64_12.dll`.
 - Qwen translates the English transcript into a natural Chinese podcast-style script.
 - Doubao/Volcengine TTS generates the Chinese MP3.
+- `VOLCENGINE_TTS_SPEED` uses an intuitive ratio: `1.0` is normal, `0.85` is slower, and `1.15` is faster.
 - New Volcengine TTS API access uses `VOLCENGINE_TTS_API_KEY`; old AppID access uses `VOLCENGINE_TTS_APPID` and `VOLCENGINE_TTS_TOKEN`.
 - If Qwen or Doubao fails, the script falls back to the older Google Translate / Edge TTS path.
 - `.env` is ignored by git and should not be shared.
+- `TRANSLATION_STYLE` supports `podcast`, `faithful`, `summary`, and `tech`.
+- Copy `glossary.example.txt` to `glossary.txt` if you want Qwen to follow project-specific terms.
+- If `LISTEN_LATER_ADD_TOKEN` is set, phone submissions must use `/add?token=...&url=...`.
 
 ## Web App
 

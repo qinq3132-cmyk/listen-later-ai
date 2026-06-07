@@ -43,6 +43,7 @@ Bilibili 链接
 - 默认模型为 `small`。
 - Whisper 模型缓存放在 `outputs/hf_cache`。
 - 能自动判断 `zh`、`en` 等语言。
+- 已修复 Windows 下 CTranslate2 找不到 `cublas64_12.dll` 的问题；程序会自动添加已有 conda Torch 环境中的 CUDA/cuDNN DLL 路径。
 
 ### 2.4 翻译与口播改写
 
@@ -137,6 +138,18 @@ Qwen 翻译和豆包 TTS 质量更好，但长视频会更慢。
 
 目标：确保真实 Bilibili 视频能稳定走完整链路。
 
+本轮已完成：
+
+1. 已增加 SQLite 任务数据库：`outputs/listen_later_ai.sqlite3`。
+2. 已持久化任务状态、阶段、进度、错误和输出文件路径。
+3. 服务重启后会从 SQLite 恢复任务。
+4. 服务启动时仍会扫描 `outputs` 目录，补充老历史记录。
+5. 已增加阶段产物复用：
+   - 已有 `transcript.txt` 时复用转写。
+   - 已有 `translated_zh.txt` 时复用中文稿。
+   - 已有 `translated_zh.mp3` 时复用中文音频。
+6. 已增加原任务重试接口：`POST /api/jobs/<job_id>/retry`。
+
 更新项：
 
 1. 增加 SQLite 任务数据库。
@@ -223,6 +236,17 @@ Qwen 翻译和豆包 TTS 质量更好，但长视频会更慢。
 
 目标：抵消云服务带来的额外耗时。
 
+本轮已完成：
+
+1. Qwen 翻译分块支持并发。
+2. 豆包 TTS 分段支持并发。
+3. 并发数可通过 `.env` 控制：
+   - `QWEN_TRANSLATE_WORKERS`
+   - `VOLCENGINE_TTS_WORKERS`
+4. Qwen 分块大小可通过 `QWEN_TRANSLATE_CHUNK_CHARS` 控制。
+5. 豆包 TTS 分段大小可通过 `VOLCENGINE_TTS_CHUNK_BYTES` 控制。
+6. 豆包分段音频会按原顺序拼接，避免顺序错乱。
+
 更新项：
 
 1. Qwen 翻译分块并发。
@@ -243,6 +267,18 @@ Qwen 翻译和豆包 TTS 质量更好，但长视频会更慢。
 ### 第四优先级：质量控制
 
 目标：让生成结果更像真正的中文播客。
+
+本轮已完成：
+
+1. 已增加翻译风格模式：
+   - `podcast`
+   - `faithful`
+   - `summary`
+   - `tech`
+2. 已通过 `TRANSLATION_STYLE` 配置 Qwen 提示词。
+3. 已增加本地术语表支持。
+4. 已新增 `glossary.example.txt`，可复制为 `glossary.txt` 使用。
+5. Qwen 提示词会自动合并术语表内容。
 
 更新项：
 
@@ -269,6 +305,16 @@ Qwen 翻译和豆包 TTS 质量更好，但长视频会更慢。
 ### 第五优先级：手机和自动化入口
 
 目标：让手机分享 B 站链接后能自动提交任务。
+
+本轮已完成：
+
+1. `/add?url=...` 已支持手机快捷提交。
+2. 已增加可选 token 鉴权。
+3. 如果 `.env` 设置 `LISTEN_LATER_ADD_TOKEN`，则 `/add` 必须携带：
+   - `?token=...`
+   - 或请求头 `X-Listen-Later-Token`
+4. `/add` 支持 JSON 返回：`/add?format=json&token=...&url=...`。
+5. `/api/health` 会显示 `add_token_required`，方便确认是否启用鉴权。
 
 更新项：
 

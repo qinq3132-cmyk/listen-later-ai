@@ -33,6 +33,7 @@ VOLCENGINE_TTS_ENDPOINT = "https://openspeech.bytedance.com/api/v1/tts"
 VOLCENGINE_TTS_V3_ENDPOINT = "https://openspeech.bytedance.com/api/v3/tts/unidirectional"
 ENV_FILE = Path(".env")
 ProgressCallback = Callable[[str, str, int], None]
+DLL_DIRECTORY_HANDLES: list[object] = []
 
 
 @dataclass
@@ -100,9 +101,88 @@ def configure_runtime(output_dir: Path, proxy: str | None) -> None:
     load_env_file()
     os.environ.setdefault("HF_HOME", str((output_dir / "hf_cache").resolve()))
     os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    configure_cuda_dll_paths()
     if proxy:
         os.environ.setdefault("HTTPS_PROXY", proxy)
         os.environ.setdefault("HTTP_PROXY", proxy)
+
+
+def candidate_cuda_dll_dirs() -> list[Path]:
+    configured = os.getenv("CUDA_DLL_DIRS", "").strip()
+    candidates: list[Path] = []
+    if configured:
+        candidates.extend(Path(item.strip()) for item in configured.split(";") if item.strip())
+
+    roots = [
+        Path(sys.prefix) / "Lib" / "site-packages" / "torch" / "lib",
+        Path(sys.prefix) / "Library" / "bin",
+        Path("E:/anaconda/envs/dtm_rtx5060ti/Lib/site-packages/torch/lib"),
+        Path("E:/anaconda/envs/rtx5070_env/Lib/site-packages/torch/lib"),
+        Path("E:/anaconda/envs/titans_5060ti/Lib/site-packages/torch/lib"),
+        Path("E:/anaconda/envs/paperdaily/Lib/site-packages/torch/lib"),
+    ]
+    candidates.extend(roots)
+
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for path in candidates:
+        resolved = str(path)
+        if resolved.lower() in seen:
+            continue
+        seen.add(resolved.lower())
+        unique.append(path)
+    return unique
+
+
+def configure_cuda_dll_paths() -> None:
+    if sys.platform != "win32":
+        return
+    for path in candidate_cuda_dll_dirs():
+        if not path.exists():
+            continue
+        has_cublas = (path / "cublas64_12.dll").exists()
+        has_cudnn = any(path.glob("cudnn*_9.dll"))
+        if not has_cublas and not has_cudnn:
+            continue
+        path_s = str(path.resolve())
+        if path_s not in os.environ.get("PATH", ""):
+            os.environ["PATH"] = path_s + os.pathsep + os.environ.get("PATH", "")
+        try:
+            DLL_DIRECTORY_HANDLES.append(os.add_dll_directory(path_s))
+        except (FileNotFoundError, OSError):
+            pass
+
+
+def env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def doubao_speech_rate_from_ratio(speed_ratio: float) -> int:
+    """Map intuitive ratio settings to Volcengine v3 speech_rate offsets."""
+    return max(-50, min(50, int(round((speed_ratio - 1.0) * 100))))
+
+
+def current_tts_config(voice: str) -> dict[str, str | float | int]:
+    speed = env_float("VOLCENGINE_TTS_SPEED", 1.0)
+    return {
+        "engine": os.getenv("TTS_ENGINE", "auto"),
+        "voice": os.getenv("VOLCENGINE_TTS_VOICE_TYPE", voice),
+        "speed_ratio": speed,
+        "doubao_v3_speech_rate": doubao_speech_rate_from_ratio(speed),
+        "sample_rate": int(env_float("VOLCENGINE_TTS_SAMPLE_RATE", 24000)),
+    }
+
+
+def tts_cache_matches(config_path: Path, expected: dict[str, str | float | int]) -> bool:
+    if not config_path.exists():
+        return False
+    try:
+        return json.loads(config_path.read_text(encoding="utf-8")) == expected
+    except (json.JSONDecodeError, OSError):
+        return False
 
 
 def stable_id(value: str) -> str:
@@ -290,6 +370,26 @@ def transcribe(
     return Transcript(language=info.language.lower(), text=text.strip())
 
 
+def transcribe_with_fallback(
+    audio_path: Path,
+    model_size: str,
+    device: str,
+    compute_type: str,
+    progress_callback: ProgressCallback | None = None,
+) -> Transcript:
+    try:
+        return transcribe(audio_path, model_size, device, compute_type, progress_callback)
+    except Exception as exc:
+        message = str(exc)
+        cuda_error = "cublas" in message.lower() or "cuda" in message.lower()
+        if device.lower() == "cpu" or not cuda_error:
+            raise
+        print(f"CUDA Whisper failed; falling back to CPU int8: {exc}")
+        if progress_callback:
+            progress_callback("transcribing", "CUDA unavailable; retrying Whisper on CPU", 30)
+        return transcribe(audio_path, model_size, "cpu", "int8", progress_callback)
+
+
 def chunk_text(text: str, max_chars: int = 1200) -> Iterable[str]:
     paragraphs = [item.strip() for item in text.splitlines() if item.strip()]
     current = ""
@@ -403,17 +503,25 @@ def translate_to_chinese_with_qwen(text: str, progress_callback: ProgressCallbac
     chunks = list(chunk_text(text, max_chars=int(os.getenv("QWEN_TRANSLATE_CHUNK_CHARS", "5000"))))
     if not chunks:
         return ""
-    translated: list[str] = []
-    for index, chunk in enumerate(chunks, start=1):
-        if progress_callback:
-            percent = 70 + int((index - 1) / len(chunks) * 15)
-            progress_callback("translating", f"Qwen rewriting chunk {index}/{len(chunks)}", percent)
-        item = translate_chunk_with_qwen(chunk)
-        if item:
-            translated.append(item)
+    translated: list[str] = [""] * len(chunks)
+    workers = max(1, int(os.getenv("QWEN_TRANSLATE_WORKERS", "2")))
+    completed = 0
+
+    def translate_one(index: int, chunk: str) -> tuple[int, str]:
+        return index, translate_chunk_with_qwen(chunk)
+
+    with ThreadPoolExecutor(max_workers=min(workers, len(chunks))) as pool:
+        futures = [pool.submit(translate_one, index, chunk) for index, chunk in enumerate(chunks)]
+        for future in as_completed(futures):
+            index, item = future.result()
+            translated[index] = item
+            completed += 1
+            if progress_callback:
+                percent = 70 + int(completed / len(chunks) * 15)
+                progress_callback("translating", f"Qwen rewriting chunk {completed}/{len(chunks)}", percent)
     if progress_callback:
         progress_callback("translating", "Qwen translation complete", 85)
-    return "\n\n".join(translated)
+    return "\n\n".join(item for item in translated if item)
 
 
 async def synthesize_edge_chinese_audio(text: str, target: Path, voice: str) -> Path:
@@ -563,7 +671,7 @@ def synthesize_doubao_v3_audio_chunk(text: str, target: Path, speaker: str) -> P
             "audio_params": {
                 "format": "mp3",
                 "sample_rate": int(os.getenv("VOLCENGINE_TTS_SAMPLE_RATE", "24000")),
-                "speech_rate": int(float(os.getenv("VOLCENGINE_TTS_SPEED", "1.0")) * 50),
+                "speech_rate": doubao_speech_rate_from_ratio(env_float("VOLCENGINE_TTS_SPEED", 1.0)),
             },
         },
     }
@@ -611,9 +719,9 @@ def synthesize_doubao_audio_chunk(text: str, target: Path, voice_type: str) -> P
         "audio": {
             "voice_type": voice_type,
             "encoding": "mp3",
-            "speed_ratio": float(os.getenv("VOLCENGINE_TTS_SPEED", "1.0")),
-            "volume_ratio": float(os.getenv("VOLCENGINE_TTS_VOLUME", "1.0")),
-            "pitch_ratio": float(os.getenv("VOLCENGINE_TTS_PITCH", "1.0")),
+            "speed_ratio": env_float("VOLCENGINE_TTS_SPEED", 1.0),
+            "volume_ratio": env_float("VOLCENGINE_TTS_VOLUME", 1.0),
+            "pitch_ratio": env_float("VOLCENGINE_TTS_PITCH", 1.0),
         },
         "request": {
             "reqid": hashlib.sha1(f"{time.time()}:{text}".encode("utf-8")).hexdigest(),
@@ -673,11 +781,20 @@ def synthesize_doubao_chinese_audio(text: str, target: Path, voice_type: str) ->
     if not chunks:
         raise RuntimeError("Cannot synthesize empty text.")
     parts_dir = target.parent / "tts_parts"
-    parts: list[Path] = []
-    for index, chunk in enumerate(chunks, start=1):
+    parts: list[Path] = [parts_dir / f"doubao_{index:04d}.mp3" for index in range(1, len(chunks) + 1)]
+    workers = max(1, int(os.getenv("VOLCENGINE_TTS_WORKERS", "3")))
+
+    def synthesize_one(index: int, chunk: str) -> Path:
         part_path = parts_dir / f"doubao_{index:04d}.mp3"
+        if part_path.exists() and part_path.stat().st_size > 0:
+            return part_path
         synthesize_doubao_audio_chunk(chunk, part_path, voice_type)
-        parts.append(part_path)
+        return part_path
+
+    with ThreadPoolExecutor(max_workers=min(workers, len(chunks))) as pool:
+        futures = [pool.submit(synthesize_one, index, chunk) for index, chunk in enumerate(chunks, start=1)]
+        for future in as_completed(futures):
+            future.result()
     return concat_mp3_files(parts, target)
 
 
@@ -803,9 +920,20 @@ def process_input(
     if progress_callback:
         progress_callback("audio-ready", "Audio is ready", 25)
 
-    transcript = transcribe(audio_path, model_size, device, compute_type, progress_callback)
     transcript_path = job_dir / "transcript.txt"
-    write_text(transcript_path, transcript.text)
+    translated_path = job_dir / "translated_zh.txt"
+    output_audio = job_dir / "translated_zh.mp3"
+    tts_config_path = job_dir / "tts_config.json"
+    cached_transcript = read_text_if_exists(transcript_path)
+    cached_language = read_language(job_dir, translated_path)
+    if cached_transcript and cached_language:
+        transcript = Transcript(language=cached_language, text=cached_transcript)
+        if progress_callback:
+            progress_callback("transcribing", "Reusing cached transcript", 70)
+    else:
+        transcript = transcribe_with_fallback(audio_path, model_size, device, compute_type, progress_callback)
+        write_text(transcript_path, transcript.text)
+        write_text(job_dir / "language.txt", transcript.language)
     print(f"Detected language: {transcript.language}")
     print(f"Transcript: {transcript_path}")
 
@@ -821,15 +949,27 @@ def process_input(
             progress_callback("done", "Original audio ready", 100)
         return ProcessResult(audio_path, transcript_path, None, audio_path, transcript.language)
 
-    translated = translate_to_chinese_with_progress(transcript.text, progress_callback)
-    translated_path = job_dir / "translated_zh.txt"
-    write_text(translated_path, translated)
+    translated = read_text_if_exists(translated_path)
+    if translated:
+        if progress_callback:
+            progress_callback("translating", "Reusing cached Chinese script", 85)
+    else:
+        translated = translate_to_chinese_with_progress(transcript.text, progress_callback)
+        write_text(translated_path, translated)
     print(f"Chinese translation: {translated_path}")
 
-    output_audio = job_dir / "translated_zh.mp3"
-    if progress_callback:
-        progress_callback("synthesizing", "Generating Chinese speech", 88)
-    synthesize_chinese_audio(translated, translated_path, output_audio, voice)
+    tts_config = current_tts_config(voice)
+    if output_audio.exists() and output_audio.stat().st_size > 0 and tts_cache_matches(tts_config_path, tts_config):
+        if progress_callback:
+            progress_callback("synthesizing", "Reusing cached Chinese audio", 98)
+    else:
+        if progress_callback:
+            progress_callback("synthesizing", "Generating Chinese speech", 88)
+        parts_dir = output_audio.parent / "tts_parts"
+        if parts_dir.exists():
+            shutil.rmtree(parts_dir)
+        synthesize_chinese_audio(translated, translated_path, output_audio, voice)
+        tts_config_path.write_text(json.dumps(tts_config, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"Chinese playback audio: {output_audio}")
     if progress_callback:
         progress_callback("done", "Chinese audio ready", 100)

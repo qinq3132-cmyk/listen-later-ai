@@ -25,11 +25,28 @@ WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "float16")
 HOST = "0.0.0.0"
 PORT = int(os.getenv("PORT", "7860"))
 APP_VERSION = "Qwen + Doubao 新版"
+DEFAULT_TTS_SPEED = os.getenv("VOLCENGINE_TTS_SPEED", "0.85")
+TTS_SPEED_OPTIONS = [
+    ("0.8", "舒缓", "0.80x"),
+    ("0.85", "推荐", "0.85x"),
+    ("0.9", "偏慢", "0.90x"),
+    ("1.0", "正常", "1.00x"),
+    ("1.1", "偏快", "1.10x"),
+]
 
 app = Flask(__name__)
 executor = ThreadPoolExecutor(max_workers=1)
 jobs_lock = threading.Lock()
 jobs: dict[str, "Job"] = {}
+
+
+def normalize_tts_speed(value: str | float | None) -> str:
+    try:
+        speed = float(value if value not in {None, ""} else DEFAULT_TTS_SPEED)
+    except (TypeError, ValueError):
+        speed = float(DEFAULT_TTS_SPEED)
+    speed = max(0.6, min(1.4, speed))
+    return f"{speed:.2f}".rstrip("0").rstrip(".")
 
 
 @dataclass
@@ -46,6 +63,7 @@ class Job:
     error: str | None = None
     title: str | None = None
     restored: bool = False
+    tts_speed: str = field(default_factory=lambda: normalize_tts_speed(DEFAULT_TTS_SPEED))
 
 
 def now_ts() -> float:
@@ -76,6 +94,7 @@ def init_db() -> None:
                 transcript_path TEXT,
                 translated_path TEXT,
                 output_audio_path TEXT,
+                tts_speed TEXT,
                 error TEXT,
                 restored INTEGER NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL,
@@ -83,6 +102,9 @@ def init_db() -> None:
             )
             """
         )
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        if "tts_speed" not in columns:
+            conn.execute("ALTER TABLE jobs ADD COLUMN tts_speed TEXT")
 
 
 def result_from_row(row: sqlite3.Row) -> ProcessResult | None:
@@ -123,6 +145,7 @@ def job_from_row(row: sqlite3.Row) -> Job:
         error=row["error"],
         title=row["title"],
         restored=bool(row["restored"]),
+        tts_speed=normalize_tts_speed(row["tts_speed"] or DEFAULT_TTS_SPEED),
     )
 
 
@@ -134,8 +157,8 @@ def save_job(job: Job) -> None:
             INSERT INTO jobs (
                 id, url, title, status, stage, message, progress, language,
                 source_audio_path, transcript_path, translated_path, output_audio_path,
-                error, restored, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                tts_speed, error, restored, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 url=excluded.url,
                 title=excluded.title,
@@ -148,6 +171,7 @@ def save_job(job: Job) -> None:
                 transcript_path=excluded.transcript_path,
                 translated_path=excluded.translated_path,
                 output_audio_path=excluded.output_audio_path,
+                tts_speed=excluded.tts_speed,
                 error=excluded.error,
                 restored=excluded.restored,
                 updated_at=excluded.updated_at
@@ -165,6 +189,7 @@ def save_job(job: Job) -> None:
                 str(result.transcript_path) if result else None,
                 str(result.translated_path) if result and result.translated_path else None,
                 str(result.output_audio) if result else None,
+                job.tts_speed,
                 job.error,
                 1 if job.restored else 0,
                 job.created_at,
@@ -444,6 +469,60 @@ PAGE = """
       gap: 10px;
       align-items: stretch;
     }
+    .voice-control {
+      grid-column: 1 / -1;
+      display: grid;
+      gap: 10px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #f8fbfd;
+      padding: 12px;
+    }
+    .control-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 800;
+    }
+    .speed-options {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .speed-option input {
+      position: absolute;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .speed-card {
+      min-height: 58px;
+      display: grid;
+      place-items: center;
+      gap: 2px;
+      border: 1px solid #d8e0ea;
+      border-radius: 8px;
+      background: #fff;
+      color: var(--ink);
+      cursor: pointer;
+      transition: border 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
+    }
+    .speed-card strong {
+      font-size: 13px;
+      line-height: 1;
+    }
+    .speed-card span {
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 800;
+    }
+    .speed-option input:checked + .speed-card {
+      border-color: var(--accent);
+      background: #ecfbf8;
+      box-shadow: 0 0 0 3px rgba(14,124,134,0.12);
+    }
     input[type="url"] {
       width: 100%;
       min-height: 52px;
@@ -700,6 +779,7 @@ PAGE = """
       .hero { padding-top: 20px; }
       h1 { font-size: 30px; }
       .form-grid { grid-template-columns: 1fr; }
+      .speed-options { grid-template-columns: 1fr 1fr; }
       button, .button { width: 100%; }
       .stats { grid-template-columns: 1fr; }
       .job-top { grid-template-columns: 1fr; }
@@ -767,6 +847,20 @@ PAGE = """
           <form id="submit-form" class="form-grid">
             <input id="url-input" name="url" type="url" inputmode="url" value="{{ prefill }}" placeholder="https://www.bilibili.com/video/... 或 https://b23.tv/..." required>
             <button id="submit-button" class="primary-action" type="submit">生成音频</button>
+            <div class="voice-control" aria-label="豆包语速设置">
+              <div class="control-head">
+                <span>豆包语速</span>
+                <span id="speed-current">{{ tts_speed }}x</span>
+              </div>
+              <div class="speed-options">
+                {% for value, label, display in tts_speed_options %}
+                <label class="speed-option">
+                  <input type="radio" name="tts_speed" value="{{ value }}" {% if value == tts_speed %}checked{% endif %}>
+                  <span class="speed-card"><strong>{{ label }}</strong><span>{{ display }}</span></span>
+                </label>
+                {% endfor %}
+              </div>
+            </div>
           </form>
           <div id="form-status" class="status-line"></div>
           <div class="stats" aria-label="任务概览">
@@ -786,6 +880,7 @@ PAGE = """
             <li><strong>翻译</strong> {{ translation_engine }}</li>
             <li><strong>语音</strong> {{ tts_engine }}</li>
             <li><strong>音色</strong> {{ tts_voice }}</li>
+            <li><strong>默认语速</strong> {{ tts_speed }}x</li>
             <li><strong>识别</strong> {{ whisper_model }} / {{ whisper_device }}</li>
           </ul>
         </section>
@@ -808,6 +903,7 @@ PAGE = """
     const submitButton = document.querySelector("#submit-button");
     const formStatus = document.querySelector("#form-status");
     const pollStatus = document.querySelector("#poll-status");
+    const speedCurrent = document.querySelector("#speed-current");
     const refreshButton = document.querySelector("#refresh-button");
     const clearButton = document.querySelector("#clear-button");
     const counts = {
@@ -832,6 +928,10 @@ PAGE = """
       const secs = value % 60;
       if (mins <= 0) return `${secs}s`;
       return `${mins}m ${String(secs).padStart(2, "0")}s`;
+    }
+
+    function selectedTtsSpeed() {
+      return document.querySelector('input[name="tts_speed"]:checked')?.value || "{{ tts_speed }}";
     }
 
     function statusLabel(status) {
@@ -873,13 +973,14 @@ PAGE = """
                 ${restored}
                 <span>${escapeHtml(job.stage)}</span>
                 <span>${escapeHtml(job.message)}</span>
+                <span>语速 ${escapeHtml(job.tts_speed || "{{ tts_speed }}")}x</span>
                 <span>耗时 ${elapsed}</span>
                 ${job.result ? `<span>语言 ${escapeHtml(job.result.language)}</span>` : ""}
               </div>
             </div>
             <div class="job-tools">
               <button class="tool-button" type="button" data-copy="${escapeHtml(job.restored ? title : job.url)}">复制${job.restored ? "标题" : "链接"}</button>
-              ${job.restored ? "" : `<button class="tool-button" type="button" data-retry="${escapeHtml(job.url)}">重新生成</button>`}
+              ${job.restored ? "" : `<button class="tool-button" type="button" data-retry-id="${escapeHtml(job.id)}">重新生成</button>`}
             </div>
           </div>
           <div class="progress-row">
@@ -931,6 +1032,7 @@ PAGE = """
     async function submitUrl(url) {
       const formData = new FormData();
       formData.set("url", url);
+      formData.set("tts_speed", selectedTtsSpeed());
       const response = await fetch("{{ url_for('api_create_job') }}", {
         method: "POST",
         body: formData,
@@ -962,15 +1064,26 @@ PAGE = """
       }
     });
 
+    form.addEventListener("change", (event) => {
+      if (event.target.matches('input[name="tts_speed"]')) {
+        speedCurrent.textContent = `${selectedTtsSpeed()}x`;
+      }
+    });
+
     jobsEl.addEventListener("click", async (event) => {
       const copyButton = event.target.closest("[data-copy]");
-      const retryButton = event.target.closest("[data-retry]");
+      const retryButton = event.target.closest("[data-retry-id]");
       if (copyButton) {
         await navigator.clipboard.writeText(copyButton.dataset.copy);
         pollStatus.textContent = "链接已复制";
       }
       if (retryButton) {
-        await submitUrl(retryButton.dataset.retry);
+        const formData = new FormData();
+        formData.set("tts_speed", selectedTtsSpeed());
+        await fetch(`/api/jobs/${encodeURIComponent(retryButton.dataset.retryId)}/retry`, {
+          method: "POST",
+          body: formData,
+        });
         await refreshJobs();
         pollStatus.textContent = "已重新提交";
       }
@@ -1019,6 +1132,8 @@ def run_job(job_id: str) -> None:
         job.updated_at = time.time()
         save_job(job)
 
+    previous_tts_speed = os.environ.get("VOLCENGINE_TTS_SPEED")
+    os.environ["VOLCENGINE_TTS_SPEED"] = job.tts_speed
     try:
         result = process_input(
             job.url,
@@ -1045,6 +1160,11 @@ def run_job(job_id: str) -> None:
             job.error = str(exc)
             job.updated_at = time.time()
             save_job(job)
+    finally:
+        if previous_tts_speed is None:
+            os.environ.pop("VOLCENGINE_TTS_SPEED", None)
+        else:
+            os.environ["VOLCENGINE_TTS_SPEED"] = previous_tts_speed
 
 
 @app.get("/")
@@ -1064,13 +1184,15 @@ def index() -> str:
         translation_engine=os.getenv("TRANSLATION_ENGINE", "google"),
         tts_engine=os.getenv("TTS_ENGINE", "edge"),
         tts_voice=os.getenv("VOLCENGINE_TTS_VOICE_TYPE", "zh-CN-XiaoxiaoNeural"),
+        tts_speed=normalize_tts_speed(DEFAULT_TTS_SPEED),
+        tts_speed_options=TTS_SPEED_OPTIONS,
     )
 
 
 @app.post("/submit")
 def submit() -> Response:
     url = request.form["url"].strip()
-    create_job(url)
+    create_job(url, request.form.get("tts_speed"))
     return redirect(url_for("index"))
 
 
@@ -1089,20 +1211,38 @@ def add_from_query() -> Response:
     url = request.args.get("url", "").strip()
     if not url:
         return "Missing url", 400
-    job_id = create_job(url)
+    job_id = create_job(url, request.args.get("tts_speed"))
     accept = request.headers.get("Accept", "")
     if "application/json" in accept or request.args.get("format") == "json":
         return jsonify({"job_id": job_id, "status": "queued"})
     return redirect(url_for("index"))
 
 
-def create_job(url: str) -> str:
+def create_job(url: str, tts_speed: str | None = None) -> str:
     job_id = uuid.uuid4().hex[:12]
     with jobs_lock:
-        jobs[job_id] = Job(id=job_id, url=url)
+        jobs[job_id] = Job(id=job_id, url=url, tts_speed=normalize_tts_speed(tts_speed))
         save_job(jobs[job_id])
     executor.submit(run_job, job_id)
     return job_id
+
+
+def retry_job(job_id: str, tts_speed: str | None = None) -> bool:
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job:
+            return False
+        job.status = "queued"
+        job.stage = "queued"
+        job.message = "等待重新处理"
+        job.progress = 0
+        job.error = None
+        if tts_speed is not None:
+            job.tts_speed = normalize_tts_speed(tts_speed)
+        job.updated_at = now_ts()
+        save_job(job)
+    executor.submit(run_job, job_id)
+    return True
 
 
 def is_source_audio(path: Path) -> bool:
@@ -1214,6 +1354,7 @@ def serialize_job(job: Job) -> dict:
         "progress": job.progress,
         "error": job.error,
         "restored": job.restored,
+        "tts_speed": job.tts_speed,
         "created_at": job.created_at,
         "updated_at": job.updated_at,
         "elapsed_seconds": round((job.updated_at if job.status in {"done", "failed"} else time.time()) - job.created_at),
@@ -1253,11 +1394,13 @@ def api_create_job() -> Response:
     if request.is_json:
         payload = request.get_json(silent=True) or {}
         url = str(payload.get("url") or "").strip()
+        tts_speed = payload.get("tts_speed")
     else:
         url = (request.form.get("url") or "").strip()
+        tts_speed = request.form.get("tts_speed")
     if not url:
         return jsonify({"error": "URL is required"}), 400
-    job_id = create_job(url)
+    job_id = create_job(url, tts_speed)
     with jobs_lock:
         job = jobs[job_id]
         payload = serialize_job(job)
@@ -1274,6 +1417,20 @@ def api_clear_finished_jobs() -> Response:
     return jsonify({"removed": removed})
 
 
+@app.post("/api/jobs/<job_id>/retry")
+def api_retry_job(job_id: str) -> Response:
+    if request.is_json:
+        payload = request.get_json(silent=True) or {}
+        tts_speed = payload.get("tts_speed")
+    else:
+        tts_speed = request.form.get("tts_speed")
+    if not retry_job(job_id, tts_speed):
+        return jsonify({"error": "Job not found"}), 404
+    with jobs_lock:
+        payload = serialize_job(jobs[job_id])
+    return jsonify({"job": payload})
+
+
 @app.get("/api/health")
 def api_health() -> Response:
     return jsonify(
@@ -1286,6 +1443,8 @@ def api_health() -> Response:
             "translation_engine": os.getenv("TRANSLATION_ENGINE", "google"),
             "tts_engine": os.getenv("TTS_ENGINE", "edge"),
             "tts_voice": os.getenv("VOLCENGINE_TTS_VOICE_TYPE", "zh-CN-XiaoxiaoNeural"),
+            "tts_speed": normalize_tts_speed(os.getenv("VOLCENGINE_TTS_SPEED", DEFAULT_TTS_SPEED)),
+            "add_token_required": bool(os.getenv("LISTEN_LATER_ADD_TOKEN", "").strip()),
         }
     )
 

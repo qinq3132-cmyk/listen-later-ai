@@ -1,0 +1,8 @@
+# Copy to glossary.txt if you want Qwen to follow project-specific terms.
+# Format: English = Chinese
+
+chip design = chip design
+inference = inference
+memory hierarchy = memory hierarchy
+compute-in-memory = compute-in-memory
+large language model = large language model
