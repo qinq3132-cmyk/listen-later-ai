@@ -68,6 +68,9 @@ VOLCENGINE_TTS_VOLUME=1.0
 VOLCENGINE_TTS_PITCH=1.0
 QWEN_TRANSLATE_WORKERS=2
 VOLCENGINE_TTS_WORKERS=3
+TTS_CLEAN_LEVEL=standard
+CONTENT_MODE=narration
+VOLCENGINE_TTS_DIALOGUE_VOICE_TYPE=zh_male_yangguangqingnian_mars_bigtts
 LISTEN_LATER_ADD_TOKEN=your-phone-shortcut-token
 
 WHISPER_MODEL_SIZE=medium
@@ -82,6 +85,9 @@ Behavior:
 - Qwen translates the English transcript into a natural Chinese podcast-style script.
 - Doubao/Volcengine TTS generates the Chinese MP3.
 - `VOLCENGINE_TTS_SPEED` uses an intuitive ratio: `1.0` is normal, `0.85` is slower, and `1.15` is faster.
+- `TTS_CLEAN_LEVEL` defaults to `standard`; the web app can choose `strong` for heavier filler-word cleanup.
+- `CONTENT_MODE=narration` keeps the default single-speaker readout; the web app can choose `dialogue` to rewrite into a two-host podcast conversation.
+- Finished web jobs can preview/edit the Chinese script and resynthesize audio without rerunning download, Whisper, or Qwen.
 - New Volcengine TTS API access uses `VOLCENGINE_TTS_API_KEY`; old AppID access uses `VOLCENGINE_TTS_APPID` and `VOLCENGINE_TTS_TOKEN`.
 - If Qwen or Doubao fails, the script falls back to the older Google Translate / Edge TTS path.
 - `.env` is ignored by git and should not be shared.

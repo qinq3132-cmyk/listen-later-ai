@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -162,7 +163,7 @@ def env_float(name: str, default: float) -> float:
 
 def doubao_speech_rate_from_ratio(speed_ratio: float) -> int:
     """Map intuitive ratio settings to Volcengine v3 speech_rate offsets."""
-    return max(-50, min(50, int(round((speed_ratio - 1.0) * 100))))
+    return max(-50, min(100, int(round((speed_ratio - 1.0) * 100))))
 
 
 def current_tts_config(voice: str) -> dict[str, str | float | int]:
@@ -170,19 +171,39 @@ def current_tts_config(voice: str) -> dict[str, str | float | int]:
     return {
         "engine": os.getenv("TTS_ENGINE", "auto"),
         "voice": os.getenv("VOLCENGINE_TTS_VOICE_TYPE", voice),
+        "dialogue_voice": os.getenv("VOLCENGINE_TTS_DIALOGUE_VOICE_TYPE", "zh_male_yangguangqingnian_mars_bigtts"),
         "speed_ratio": speed,
         "doubao_v3_speech_rate": doubao_speech_rate_from_ratio(speed),
         "sample_rate": int(env_float("VOLCENGINE_TTS_SAMPLE_RATE", 24000)),
+        "clean_level": os.getenv("TTS_CLEAN_LEVEL", "standard").strip().lower() or "standard",
+        "content_mode": os.getenv("CONTENT_MODE", "narration").strip().lower() or "narration",
+        "podcast_style": os.getenv("PODCAST_STYLE", "explainer").strip().lower() or "explainer",
+        "podcast_length": os.getenv("PODCAST_LENGTH", "standard").strip().lower() or "standard",
     }
 
 
-def tts_cache_matches(config_path: Path, expected: dict[str, str | float | int]) -> bool:
+def current_script_config() -> dict[str, str]:
+    return {
+        "translation_engine": os.getenv("TRANSLATION_ENGINE", "auto"),
+        "translation_style": os.getenv("TRANSLATION_STYLE", "podcast"),
+        "content_mode": os.getenv("CONTENT_MODE", "narration").strip().lower() or "narration",
+        "podcast_style": os.getenv("PODCAST_STYLE", "explainer").strip().lower() or "explainer",
+        "podcast_length": os.getenv("PODCAST_LENGTH", "standard").strip().lower() or "standard",
+        "dashscope_model": os.getenv("DASHSCOPE_MODEL", "qwen-plus"),
+    }
+
+
+def cache_matches(config_path: Path, expected: dict[str, str | float | int]) -> bool:
     if not config_path.exists():
         return False
     try:
         return json.loads(config_path.read_text(encoding="utf-8")) == expected
     except (json.JSONDecodeError, OSError):
         return False
+
+
+def tts_cache_matches(config_path: Path, expected: dict[str, str | float | int]) -> bool:
+    return cache_matches(config_path, expected)
 
 
 def stable_id(value: str) -> str:
@@ -524,6 +545,39 @@ def translate_to_chinese_with_qwen(text: str, progress_callback: ProgressCallbac
     return "\n\n".join(item for item in translated if item)
 
 
+def clean_text_for_tts(text: str, level: str | None = None) -> str:
+    level = (level or os.getenv("TTS_CLEAN_LEVEL", "standard")).strip().lower()
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"```[\s\S]*?```", lambda match: match.group(0).replace("```", ""), text)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    text = re.sub(r"(\*\*|__)(.*?)\1", r"\2", text)
+    text = re.sub(r"(\*|_)(.*?)\1", r"\2", text)
+    text = re.sub(r"^\s{0,3}#{1,6}\s*", "", text, flags=re.MULTILINE)
+    text = re.sub(r"^\s*[-*+]\s+", "", text, flags=re.MULTILINE)
+    text = re.sub(r"^\s*\d+[.)、]\s+", "", text, flags=re.MULTILINE)
+    text = re.sub(r"[#*_>`]+", "", text)
+    text = re.sub(r"\[(.*?)\]\((.*?)\)", r"\1", text)
+    text = re.sub(r"\b(yes|yeah|yep|ok|okay|um|uh|er|you know|i mean)([\s,.;:!?，。！？、]+(?:yes|yeah|yep|ok|okay|um|uh|er|you know|i mean))+\b", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(you know|i mean|um|uh|er)\b[\s,.;:!?，。！？、]+", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"(?:(是的|对|嗯|呃|啊|好|没错)[，,、\s]*){2,}", r"\1，", text)
+    text = re.sub(r"(你知道|你懂吧|就是说|怎么说呢|老实说|说实话)[，,、\s]+", "", text)
+    if level == "strong":
+        text = re.sub(
+            r"\b(you know|i mean|kind of|sort of|basically|actually|literally|like|right|so)\b[\s,.;:!?，。！？、]*",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        text = re.sub(r"(你知道|你懂吧|就是说|怎么说呢)[，,、\s]+", "", text)
+        text = re.sub(r"(然后呢|然后|其实|基本上|大概|有点|某种程度上)[，,、\s]*", "", text)
+        text = re.sub(r"([\u4e00-\u9fff]{1,4})[，,、\s]*\1(?=[，。！？、,.!?]|\s|$)", r"\1", text)
+    text = re.sub(r"([，。！？、,.!?])\1+", r"\1", text)
+    text = re.sub(r"(^|\n)[，,、\s]+", r"\1", text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
 async def synthesize_edge_chinese_audio(text: str, target: Path, voice: str) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     communicate = Communicate(text=text, voice=voice)
@@ -798,6 +852,44 @@ def synthesize_doubao_chinese_audio(text: str, target: Path, voice_type: str) ->
     return concat_mp3_files(parts, target)
 
 
+def parse_dialogue_lines(text: str) -> list[tuple[str, str]]:
+    lines: list[tuple[str, str]] = []
+    current_speaker = "A"
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = re.match(r"^(主播A|主持人A|A|甲)[:：]\s*(.+)$", line)
+        if match:
+            current_speaker = "A"
+            lines.append((current_speaker, match.group(2).strip()))
+            continue
+        match = re.match(r"^(主播B|主持人B|B|乙)[:：]\s*(.+)$", line)
+        if match:
+            current_speaker = "B"
+            lines.append((current_speaker, match.group(2).strip()))
+            continue
+        lines.append((current_speaker, re.sub(r"^(主播A|主持人A|主播B|主持人B|A|B|甲|乙)[:：]\s*", "", line)))
+    return [(speaker, content) for speaker, content in lines if content]
+
+
+def synthesize_doubao_dialogue_audio(text: str, target: Path, primary_voice: str, secondary_voice: str) -> Path:
+    lines = parse_dialogue_lines(text)
+    if not lines:
+        return synthesize_doubao_chinese_audio(text, target, primary_voice)
+    parts_dir = target.parent / "dialogue_parts"
+    parts: list[Path] = []
+    part_index = 1
+    for speaker, content in lines:
+        voice_type = primary_voice if speaker == "A" else secondary_voice
+        for chunk in chunk_text_by_utf8_bytes(content, int(os.getenv("VOLCENGINE_TTS_CHUNK_BYTES", "900"))):
+            part_path = parts_dir / f"dialogue_{part_index:04d}_{speaker}.mp3"
+            synthesize_doubao_audio_chunk(chunk, part_path, voice_type)
+            parts.append(part_path)
+            part_index += 1
+    return concat_mp3_files(parts, target)
+
+
 def synthesize_chinese_audio(
     text: str,
     text_path: Path,
@@ -808,7 +900,10 @@ def synthesize_chinese_audio(
     has_doubao_key = os.getenv("VOLCENGINE_TTS_API_KEY") or os.getenv("VOLCENGINE_TTS_TOKEN")
     if tts_engine in {"doubao", "volcengine"} or (tts_engine != "edge" and has_doubao_key):
         doubao_voice = os.getenv("VOLCENGINE_TTS_VOICE_TYPE", "BV001_streaming")
+        dialogue_voice = os.getenv("VOLCENGINE_TTS_DIALOGUE_VOICE_TYPE", "zh_male_yangguangqingnian_mars_bigtts")
         try:
+            if os.getenv("CONTENT_MODE", "narration").strip().lower() == "dialogue":
+                return synthesize_doubao_dialogue_audio(text, target, doubao_voice, dialogue_voice)
             return synthesize_doubao_chinese_audio(text, target, doubao_voice)
         except Exception as exc:
             print(f"Doubao TTS failed; falling back to Edge TTS: {exc}")
@@ -856,26 +951,57 @@ def load_glossary() -> str:
 
 def translation_system_prompt() -> str:
     style = os.getenv("TRANSLATION_STYLE", "podcast").strip().lower()
+    content_mode = os.getenv("CONTENT_MODE", "narration").strip().lower()
+    podcast_style = os.getenv("PODCAST_STYLE", "explainer").strip().lower()
+    podcast_length = os.getenv("PODCAST_LENGTH", "standard").strip().lower()
+    tts_rules = (
+        "\n\n输出要求："
+        "1. 先理解语义和上下文，再改写为中文，不要机械逐句对应。"
+        "2. 删除 yes/yeah/um/uh/you know/I mean 等口头填充词、寒暄性重复和无意义确认；"
+        "如果反复表达同一意思，只保留一次。"
+        "3. 不要输出 Markdown，不要使用 **、#、-、编号列表、反引号或表格。"
+        "4. 所有内容都要适合直接朗读，避免括号说明、舞台提示和不可读符号。"
+        "5. 只输出最终中文稿。"
+    )
     prompts = {
         "faithful": (
             "你是专业英中翻译。请忠实翻译英文转写稿，保留原意、人物观点和技术术语。"
-            "表达要自然，但不要增删重要信息。只输出中文。"
+            "表达要自然，但不要增删重要信息。"
         ),
         "summary": (
             "你是中文播客编辑。请把英文转写稿压缩改写为中文精简口播稿，保留核心观点、关键事实和技术术语，"
-            "删除重复、跑题和弱信息。只输出中文。"
+            "删除重复、跑题和弱信息。"
         ),
         "tech": (
             "你是科技访谈中文本地化编辑。请把英文技术访谈转写稿改写成自然中文口播稿。"
-            "准确处理芯片、AI、软件、商业和研究术语；长句拆短；删除口吃和重复；保持逻辑清晰。只输出中文。"
+            "准确处理芯片、AI、软件、商业和研究术语；长句拆短；删除口吃和重复；保持逻辑清晰。"
         ),
         "podcast": (
             "你是专业的英文播客中文本地化编辑。把英文访谈转写稿改写成自然中文口播稿。"
             "不要逐字直译；保留原意、人物观点和技术术语；删除口吃、重复和无意义填充词；"
-            "长句拆短，让中文适合朗读，像中文播客主持人在自然讲述。只输出中文稿。"
+            "长句拆短，让中文适合朗读，像中文播客主持人在自然讲述。"
         ),
     }
-    prompt = prompts.get(style, prompts["podcast"])
+    prompt = prompts.get(style, prompts["podcast"]) + tts_rules
+    if content_mode == "dialogue":
+        style_rules = {
+            "explainer": "整体风格像知识讲解型播客：清楚、耐心、层层递进，适合学习。",
+            "casual": "整体风格像轻松聊天型播客：自然、有来有回，但不要贫嘴和跑题。",
+            "interview": "整体风格像科技访谈：主播A多引导提问，主播B负责解释和补充观点。",
+        }.get(podcast_style, "整体风格像知识讲解型播客：清楚、耐心、层层递进，适合学习。")
+        length_rules = {
+            "brief": "长度控制为原文信息的精简版，保留核心观点，删除细枝末节。",
+            "standard": "长度控制为标准版，保留主要论证、关键例子和必要背景。",
+            "deep": "长度控制为深度版，保留更多解释、背景和技术细节，但仍要避免重复。",
+        }.get(podcast_length, "长度控制为标准版，保留主要论证、关键例子和必要背景。")
+        prompt += (
+            "\n\n播客对话模式：请不要写成单人口播。请先理解原文核心内容，再改写成两位中文播客主播的自然对话。"
+            "角色固定为“主播A”和“主播B”。每一行必须以“主播A：”或“主播B：”开头。"
+            "不要使用旁白、章节标题、Markdown、项目符号或括号舞台说明。"
+            "对话应有承接、追问、解释和总结，但不要虚构原文没有的事实。"
+            "可以把过长的技术段落拆成问答，让听众更容易理解。"
+            f"{style_rules}{length_rules}"
+        )
     glossary = load_glossary()
     if glossary:
         prompt += "\n\n请优先遵守以下术语表：\n" + glossary
@@ -924,6 +1050,7 @@ def process_input(
     translated_path = job_dir / "translated_zh.txt"
     output_audio = job_dir / "translated_zh.mp3"
     tts_config_path = job_dir / "tts_config.json"
+    script_config_path = job_dir / "script_config.json"
     cached_transcript = read_text_if_exists(transcript_path)
     cached_language = read_language(job_dir, translated_path)
     if cached_transcript and cached_language:
@@ -949,12 +1076,18 @@ def process_input(
             progress_callback("done", "Original audio ready", 100)
         return ProcessResult(audio_path, transcript_path, None, audio_path, transcript.language)
 
-    translated = read_text_if_exists(translated_path)
+    script_config = current_script_config()
+    translated = read_text_if_exists(translated_path) if cache_matches(script_config_path, script_config) else None
     if translated:
         if progress_callback:
             progress_callback("translating", "Reusing cached Chinese script", 85)
     else:
         translated = translate_to_chinese_with_progress(transcript.text, progress_callback)
+        write_text(translated_path, translated)
+        script_config_path.write_text(json.dumps(script_config, ensure_ascii=False, indent=2), encoding="utf-8")
+    cleaned_translated = clean_text_for_tts(translated, os.getenv("TTS_CLEAN_LEVEL", "standard"))
+    if cleaned_translated != translated:
+        translated = cleaned_translated
         write_text(translated_path, translated)
     print(f"Chinese translation: {translated_path}")
 
@@ -968,6 +1101,9 @@ def process_input(
         parts_dir = output_audio.parent / "tts_parts"
         if parts_dir.exists():
             shutil.rmtree(parts_dir)
+        dialogue_parts_dir = output_audio.parent / "dialogue_parts"
+        if dialogue_parts_dir.exists():
+            shutil.rmtree(dialogue_parts_dir)
         synthesize_chinese_audio(translated, translated_path, output_audio, voice)
         tts_config_path.write_text(json.dumps(tts_config, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"Chinese playback audio: {output_audio}")
